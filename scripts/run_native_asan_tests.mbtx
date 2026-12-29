@@ -48,7 +48,9 @@ async fn detect_uname_s() -> String {
   if @path.sep == '\\' || @env.get_env_var("OS") == Some("Windows_NT") {
     return "Windows"
   }
-  let res = @process.run("uname", ["-s"], stdout=Collect)
+  let res = @process.run("uname", ["-s"], stdout=Collect, accepted_exit_code=code => {
+    code == 0
+  })
   res.stdout_text().trim().to_owned()
 }
 

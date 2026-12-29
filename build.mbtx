@@ -73,7 +73,9 @@ async fn detect_platform() -> String {
   if is_windows() {
     return "win32"
   }
-  let res = @process.run("uname", ["-s"], stdout=Collect)
+  let res = @process.run("uname", ["-s"], stdout=Collect, accepted_exit_code=code => {
+    code == 0
+  })
   normalize_platform(res.stdout_text())
 }
 
@@ -86,7 +88,9 @@ async fn detect_arch() -> String {
     }
     return normalize_arch(raw)
   }
-  let res = @process.run("uname", ["-m"], stdout=Collect)
+  let res = @process.run("uname", ["-m"], stdout=Collect, accepted_exit_code=code => {
+    code == 0
+  })
   normalize_arch(res.stdout_text())
 }
 
@@ -343,12 +347,13 @@ async fn extract_zip(
     let ps_out = out_dir.replace_all(old="'", new="''")
     run_checked("powershell", [
       "-NoProfile",
+      "-NonInteractive",
       "-Command",
-      "Expand-Archive -Path '" +
+      "$ErrorActionPreference = 'Stop'; $env:PSModulePath = $PSHOME + '\\Modules'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('" +
       ps_zip +
-      "' -DestinationPath '" +
+      "', '" +
       ps_out +
-      "' -Force",
+      "')",
     ])
     return
   }

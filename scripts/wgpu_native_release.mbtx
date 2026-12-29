@@ -46,7 +46,9 @@ async fn detect_host_platform() -> String {
   if is_windows() {
     return "win32"
   }
-  let res = @process.run("uname", ["-s"], stdout=Collect)
+  let res = @process.run("uname", ["-s"], stdout=Collect, accepted_exit_code=code => {
+    code == 0
+  })
   normalize_platform(res.stdout_text())
 }
 
@@ -59,7 +61,9 @@ async fn detect_host_arch() -> String {
     }
     return normalize_arch(raw)
   }
-  let res = @process.run("uname", ["-m"], stdout=Collect)
+  let res = @process.run("uname", ["-m"], stdout=Collect, accepted_exit_code=code => {
+    code == 0
+  })
   normalize_arch(res.stdout_text())
 }
 
