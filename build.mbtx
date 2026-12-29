@@ -1,0 +1,673 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/crypto/sha256",
+  "moonbitlang/core/encoding/hex",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+const MODULE_NAME : String = "Milky2018/wgpu_mbt"
+
+///|
+struct ReleaseAsset {
+  archive : String
+  sha256 : String
+  static_lib_rel : String
+  link_flags : Array[String]
+  pipeline_async : Bool
+  compilation_info : Bool
+}
+
+///|
+struct ReleaseInfo {
+  repo : String
+  tag : String
+  rev : String
+  assets : Map[String, ReleaseAsset]
+}
+
+///|
+suberror BuildError {
+  BuildError(String)
+}
+
+///|
+fn[T] fail(msg : String) -> T raise BuildError {
+  raise BuildError(msg)
+}
+
+///|
+fn is_windows() -> Bool {
+  @path.sep == '\\' || @env.get_env_var("OS") == Some("Windows_NT")
+}
+
+///|
+fn normalize_platform(raw : String) -> String {
+  let value = raw.trim().to_owned().to_lower()
+  match value {
+    "linux" => "linux"
+    "darwin" | "macos" => "darwin"
+    "win32" | "windows" => "win32"
+    _ => value
+  }
+}
+
+///|
+fn normalize_arch(raw : String) -> String {
+  let value = raw.trim().to_owned().to_lower()
+  match value {
+    "x64" | "x86_64" | "amd64" => "x64"
+    "arm64" | "aarch64" => "arm64"
+    _ => value
+  }
+}
+
+///|
+async fn detect_platform() -> String {
+  if is_windows() {
+    return "win32"
+  }
+  let res = @process.run("uname", ["-s"], stdout=Collect)
+  normalize_platform(res.stdout_text())
+}
+
+///|
+async fn detect_arch() -> String {
+  if is_windows() {
+    let raw = match @env.get_env_var("PROCESSOR_ARCHITEW6432") {
+      Some(v) if !v.trim().is_empty() => v
+      _ => @env.get_env_var("PROCESSOR_ARCHITECTURE").unwrap_or("AMD64")
+    }
+    return normalize_arch(raw)
+  }
+  let res = @process.run("uname", ["-m"], stdout=Collect)
+  normalize_arch(res.stdout_text())
+}
+
+///|
+fn homedir(platform : String) -> String {
+  if platform == "win32" {
+    if @env.get_env_var("USERPROFILE") is Some(v) && !v.is_empty() {
+      return v
+    }
+    let drive = @env.get_env_var("HOMEDRIVE").unwrap_or("")
+    let hpath = @env.get_env_var("HOMEPATH").unwrap_or("")
+    if !drive.is_empty() || !hpath.is_empty() {
+      return drive + hpath
+    }
+  }
+  @env.get_env_var("HOME").unwrap_or("")
+}
+
+///|
+fn join_path(parts : Array[String]) -> String {
+  let mut acc = @path.Path(parts[0])
+  for i = 1; i < parts.length(); i = i + 1 {
+    acc = acc / @path.Path(parts[i])
+  }
+  acc.to_string()
+}
+
+///|
+fn cache_root(platform : String) -> String {
+  if @env.get_env_var("MBT_WGPU_NATIVE_CACHE_DIR") is Some(v) && !v.is_empty() {
+    return v
+  }
+  let home = homedir(platform)
+  if platform == "win32" {
+    let local_app_data = match @env.get_env_var("LOCALAPPDATA") {
+      Some(v) if !v.is_empty() => v
+      _ => join_path([home, "AppData", "Local"])
+    }
+    return join_path([local_app_data, "wgpu_mbt", "cache"])
+  }
+  if platform == "darwin" {
+    return join_path([home, "Library", "Caches", "wgpu_mbt"])
+  }
+  join_path([home, ".cache", "wgpu_mbt"])
+}
+
+///|
+fn extracted_root_override() -> String {
+  match @env.get_env_var("MBT_WGPU_NATIVE_ROOT") {
+    Some(v) if !v.is_empty() => {
+      let p = @path.Path(v)
+      if p.is_absolute() {
+        p.normalize().to_string()
+      } else {
+        match @env.current_dir() {
+          Some(cwd) => (@path.Path(cwd) / p).normalize().to_string()
+          None => p.normalize().to_string()
+        }
+      }
+    }
+    _ => ""
+  }
+}
+
+///|
+fn quote_arg(value : String) -> String {
+  if !value.contains(" ") && !value.contains("\t") {
+    return value
+  }
+  "\"" + value.replace_all(old="\"", new="\\\"") + "\""
+}
+
+///|
+fn escape_define_string(value : String) -> String {
+  value.replace_all(old="\\", new="\\\\").replace_all(old="\"", new="\\\"")
+}
+
+///|
+fn pkg(path_suffix : String) -> String {
+  if path_suffix.is_empty() {
+    MODULE_NAME
+  } else {
+    MODULE_NAME + "/" + path_suffix
+  }
+}
+
+///|
+fn sanitizer_compile_flags(
+  sanitize_mode : String,
+) -> Array[String] raise BuildError {
+  if sanitize_mode.is_empty() {
+    return []
+  }
+  if sanitize_mode != "address" {
+    fail("unsupported MBT_WGPU_NATIVE_SANITIZE: " + sanitize_mode)
+  }
+  ["-fsanitize=address", "-fno-omit-frame-pointer"]
+}
+
+///|
+fn sanitizer_link_flags(
+  sanitize_mode : String,
+) -> Array[String] raise BuildError {
+  if sanitize_mode.is_empty() {
+    return []
+  }
+  if sanitize_mode != "address" {
+    fail("unsupported MBT_WGPU_NATIVE_SANITIZE: " + sanitize_mode)
+  }
+  ["-fsanitize=address"]
+}
+
+///|
+fn stub_cc_flags(
+  platform : String,
+  release : ReleaseInfo,
+  static_link : Bool,
+  asset : ReleaseAsset?,
+  sanitize_mode : String,
+) -> String raise BuildError {
+  let flags : Array[String] = [
+    "-DMBT_WGPU_STATIC_LINK=" + (if static_link { "1" } else { "0" }),
+    "-DMBT_WGPU_SUPPORTED_TAG=\\\"" + escape_define_string(release.tag) + "\\\"",
+    "-DMBT_WGPU_SUPPORTED_REV=\\\"" + escape_define_string(release.rev) + "\\\"",
+  ]
+  if platform == "win32" {
+    flags.push("/std:c11")
+    flags.push("/experimental:c11atomics")
+  }
+  match (static_link, asset) {
+    (true, Some(a)) => {
+      flags.push(
+        "-DMBT_WGPU_STATIC_HAS_PIPELINE_ASYNC=" +
+        (if a.pipeline_async { "1" } else { "0" }),
+      )
+      flags.push(
+        "-DMBT_WGPU_STATIC_HAS_COMPILATION_INFO=" +
+        (if a.compilation_info { "1" } else { "0" }),
+      )
+      flags.push(
+        "-DMBT_WGPU_STATIC_ARCHIVE=\\\"" +
+        escape_define_string(a.archive) +
+        "\\\"",
+      )
+    }
+    _ => {
+      flags.push("-DMBT_WGPU_STATIC_HAS_PIPELINE_ASYNC=0")
+      flags.push("-DMBT_WGPU_STATIC_HAS_COMPILATION_INFO=0")
+      flags.push("-DMBT_WGPU_STATIC_ARCHIVE=\\\"\\\"")
+    }
+  }
+  for f in sanitizer_compile_flags(sanitize_mode) {
+    flags.push(f)
+  }
+  flags.join(" ")
+}
+
+///|
+async fn run_checked(command : String, args : Array[String]) -> Unit {
+  let res = @process.run(
+    command,
+    args,
+    stdin=Inherit,
+    stdout=Inherit,
+    stderr=Inherit,
+    accepted_exit_code=fn(_) { true },
+  )
+  if res.exit_code != 0 {
+    fail(command + " exited with status " + res.exit_code.to_string())
+  }
+}
+
+///|
+async fn sha256_file(file_path : String) -> String {
+  let bytes = @fs.read_binary(file_path)
+  @hex.encode(@sha256.sum256(bytes)).to_lower()
+}
+
+///|
+async fn copy_dir_recursive(src : String, dst : String) -> Unit {
+  @fs.mkdir(dst, recursive=true, allow_existing=true)
+  let entries = @fs.readdir(src, include_hidden=true)
+  for entry in entries {
+    let src_path = join_path([src, entry])
+    let dst_path = join_path([dst, entry])
+    match @fs.kind(src_path, follow_symlink=false) {
+      Directory => copy_dir_recursive(src_path, dst_path)
+      Regular => {
+        let data = @fs.read_binary(src_path)
+        @fs.write_binary(dst_path, data, create_mode=CreateOrTruncate)
+      }
+      _ => {
+        let data = @fs.read_binary(src_path)
+        @fs.write_binary(dst_path, data, create_mode=CreateOrTruncate)
+      }
+    }
+  }
+}
+
+///|
+async fn validate_extracted_release_root(
+  release : ReleaseInfo,
+  root_dir : String,
+  lib_rel : String,
+) -> String {
+  let lib_path = join_path([root_dir, lib_rel])
+  let tag_path = join_path([root_dir, "wgpu-native-meta", "wgpu-native-git-tag"])
+  if !@fs.exists(lib_path) {
+    fail("MBT_WGPU_NATIVE_ROOT is missing " + lib_rel + ": " + lib_path)
+  }
+  if !@fs.exists(tag_path) {
+    fail("MBT_WGPU_NATIVE_ROOT is missing release metadata: " + tag_path)
+  }
+  let tag = @fs.read_text(tag_path).trim().to_owned()
+  if tag != release.tag {
+    fail(
+      "MBT_WGPU_NATIVE_ROOT tag mismatch: expected " +
+      release.tag +
+      ", got " +
+      tag,
+    )
+  }
+  root_dir
+}
+
+///|
+async fn download_file(url : String, out_path : String) -> Unit {
+  let args : Array[String] = [
+    "-L", "--fail", "--silent", "--show-error", "-o", out_path,
+  ]
+  let token = match @env.get_env_var("GH_TOKEN") {
+    Some(v) if !v.is_empty() => v
+    _ => @env.get_env_var("GITHUB_TOKEN").unwrap_or("")
+  }
+  if !token.is_empty() {
+    args.push("-H")
+    args.push("Authorization: Bearer " + token)
+  }
+  args.push("-H")
+  args.push("Accept: application/octet-stream")
+  args.push(url)
+  run_checked("curl", args)
+}
+
+///|
+async fn extract_zip(
+  platform : String,
+  zip_path : String,
+  out_dir : String,
+) -> Unit {
+  @fs.mkdir(out_dir, recursive=true, allow_existing=true)
+  if platform == "win32" {
+    let ps_zip = zip_path.replace_all(old="'", new="''")
+    let ps_out = out_dir.replace_all(old="'", new="''")
+    run_checked("powershell", [
+      "-NoProfile",
+      "-Command",
+      "Expand-Archive -Path '" +
+      ps_zip +
+      "' -DestinationPath '" +
+      ps_out +
+      "' -Force",
+    ])
+    return
+  }
+  run_checked("unzip", ["-q", "-o", zip_path, "-d", out_dir])
+}
+
+///|
+async fn ensure_static_artifact(
+  platform : String,
+  release : ReleaseInfo,
+  asset : ReleaseAsset,
+) -> String {
+  let preseeded_root = extracted_root_override()
+  if !preseeded_root.is_empty() {
+    return validate_extracted_release_root(
+      release,
+      preseeded_root,
+      asset.static_lib_rel,
+    )
+  }
+  let archive_dir = match asset.archive.strip_suffix(".zip") {
+    Some(v) => v.to_owned()
+    None => asset.archive
+  }
+  let base_dir = join_path([
+    cache_root(platform),
+    "wgpu-native",
+    release.tag,
+    archive_dir,
+  ])
+  let static_lib_path = join_path([base_dir, asset.static_lib_rel])
+  let tag_path = join_path([base_dir, "wgpu-native-meta", "wgpu-native-git-tag"])
+  if @fs.exists(static_lib_path) && @fs.exists(tag_path) {
+    let tag = @fs.read_text(tag_path).trim().to_owned()
+    if tag == release.tag {
+      return base_dir
+    }
+  }
+
+  let tmp_dir = @fs.tmpdir(prefix="wgpu-mbt-static-")
+  let zip_path = join_path([tmp_dir, asset.archive])
+  let extract_dir = join_path([tmp_dir, "extract"])
+  let asset_url = "https://github.com/" +
+    release.repo +
+    "/releases/download/" +
+    release.tag +
+    "/" +
+    asset.archive
+
+  errdefer @fs.remove(tmp_dir, recursive=true, allow_missing=true)
+  download_file(asset_url, zip_path)
+  let actual_sha = sha256_file(zip_path)
+  if actual_sha != asset.sha256 {
+    fail(
+      "sha256 mismatch for " +
+      asset.archive +
+      ": expected " +
+      asset.sha256 +
+      ", got " +
+      actual_sha,
+    )
+  }
+  extract_zip(platform, zip_path, extract_dir)
+  let extracted_static_lib = join_path([extract_dir, asset.static_lib_rel])
+  let extracted_tag_path = join_path([
+    extract_dir, "wgpu-native-meta", "wgpu-native-git-tag",
+  ])
+  if !@fs.exists(extracted_static_lib) {
+    fail("missing static library after extraction: " + extracted_static_lib)
+  }
+  if !@fs.exists(extracted_tag_path) {
+    fail("missing release metadata after extraction: " + extracted_tag_path)
+  }
+  let extracted_tag = @fs.read_text(extracted_tag_path).trim().to_owned()
+  if extracted_tag != release.tag {
+    fail(
+      "unexpected release metadata tag: expected " +
+      release.tag +
+      ", got " +
+      extracted_tag,
+    )
+  }
+  @fs.remove(base_dir, recursive=true, allow_missing=true)
+  @fs.mkdir(
+    @path.Path(base_dir).dirname().to_string(),
+    recursive=true,
+    allow_existing=true,
+  )
+  copy_dir_recursive(extract_dir, base_dir)
+  @fs.remove(tmp_dir, recursive=true, allow_missing=true)
+  base_dir
+}
+
+///|
+async fn static_link_flags(
+  platform : String,
+  base_dir : String,
+  asset : ReleaseAsset,
+  sanitize_mode : String,
+) -> String {
+  let static_lib_path = join_path([base_dir, asset.static_lib_rel])
+  let normalized_static_lib_path = if platform == "win32" {
+    static_lib_path.replace_all(old="\\", new="/")
+  } else {
+    static_lib_path
+  }
+  let flags : Array[String] = [quote_arg(normalized_static_lib_path)]
+  for f in asset.link_flags {
+    flags.push(f)
+  }
+  if platform == "win32" {
+    let explicit_vulkan_lib = @env.get_env_var("MBT_WGPU_VULKAN_LIB").unwrap_or(
+      "",
+    )
+    let sdk_root = @env.get_env_var("VULKAN_SDK").unwrap_or("")
+    let sdk_version = @env.get_env_var("VULKAN_VERSION").unwrap_or("")
+    let candidates : Array[String] = []
+    if !explicit_vulkan_lib.is_empty() {
+      candidates.push(explicit_vulkan_lib)
+    }
+    if !sdk_root.is_empty() {
+      if !sdk_version.is_empty() {
+        candidates.push(
+          join_path([sdk_root, sdk_version, "Lib", "vulkan-1.lib"]),
+        )
+      }
+      candidates.push(join_path([sdk_root, "Lib", "vulkan-1.lib"]))
+    }
+    let mut vulkan_import_lib : String? = None
+    for candidate in candidates {
+      if @fs.exists(candidate) {
+        vulkan_import_lib = Some(candidate.replace_all(old="\\", new="/"))
+        break
+      }
+    }
+    match vulkan_import_lib {
+      Some(lib) => flags.push(quote_arg(lib))
+      None => flags.push("-lvulkan-1")
+    }
+  }
+  for f in sanitizer_link_flags(sanitize_mode) {
+    flags.push(f)
+  }
+  flags.join(" ")
+}
+
+///|
+async fn find_manifest_path() -> String {
+  let rel = "scripts/wgpu_native_release.json"
+  if @env.get_env_var("MOON_MOD") is Some(mod_file) && !mod_file.is_empty() {
+    let candidate = (@path.Path(mod_file).dirname() / @path.Path(rel)).to_string()
+    if @fs.exists(candidate) {
+      return candidate
+    }
+  }
+  let roots : Array[String] = []
+  if @env.current_dir() is Some(cwd) {
+    roots.push(cwd)
+  }
+  let args = @env.args()
+  if !args.is_empty() {
+    let exe = args[0]
+    match exe.find("/_build/") {
+      Some(idx) => roots.push(exe[:idx].to_owned())
+      None =>
+        match exe.find("\\_build\\") {
+          Some(idx) => roots.push(exe[:idx].to_owned())
+          None => ()
+        }
+    }
+  }
+  for start in roots {
+    let mut cur = @path.Path(start)
+    for _ in 0..<16 {
+      let candidate = (cur / @path.Path(rel)).to_string()
+      if @fs.exists(candidate) {
+        return candidate
+      }
+      let parent = cur.dirname()
+      if parent == cur {
+        break
+      }
+      cur = parent
+    }
+  }
+  fail("could not locate " + rel)
+}
+
+///|
+async fn load_release_info() -> ReleaseInfo {
+  let manifest_path = find_manifest_path()
+  let parsed = @json.parse(@fs.read_text(manifest_path))
+  guard parsed is Object(root) else {
+    fail("invalid release manifest: expected object")
+  }
+  guard root.get("repo") is Some(String(repo)) else {
+    fail("invalid release manifest: missing repo")
+  }
+  guard root.get("tag") is Some(String(tag)) else {
+    fail("invalid release manifest: missing tag")
+  }
+  guard root.get("rev") is Some(String(rev)) else {
+    fail("invalid release manifest: missing rev")
+  }
+  guard root.get("assets") is Some(Object(assets_obj)) else {
+    fail("invalid release manifest: missing assets")
+  }
+  let assets : Map[String, ReleaseAsset] = Map([])
+  for key, val in assets_obj {
+    guard val is Object(a) else { fail("invalid asset entry for " + key) }
+    guard a.get("staticArchive") is Some(String(archive)) else {
+      fail("missing staticArchive for " + key)
+    }
+    guard a.get("staticSha256") is Some(String(sha256)) else {
+      fail("missing staticSha256 for " + key)
+    }
+    guard a.get("staticLibRel") is Some(String(static_lib_rel)) else {
+      fail("missing staticLibRel for " + key)
+    }
+    guard a.get("linkFlags") is Some(Array(flags_json)) else {
+      fail("missing linkFlags for " + key)
+    }
+    let link_flags : Array[String] = []
+    for item in flags_json {
+      if item is String(s) {
+        link_flags.push(s)
+      }
+    }
+    let pipeline_async = match a.get("pipelineAsync") {
+      Some(True) => true
+      _ => false
+    }
+    let compilation_info = match a.get("compilationInfo") {
+      Some(True) => true
+      _ => false
+    }
+    assets[key] = ReleaseAsset::{
+      archive,
+      sha256,
+      static_lib_rel,
+      link_flags,
+      pipeline_async,
+      compilation_info,
+    }
+  }
+  ReleaseInfo::{ repo, tag, rev, assets, }
+}
+
+///|
+fn main {
+  try {
+    let raw_link_mode = match @env.get_env_var("MBT_WGPU_LINK_MODE") {
+      Some(v) if !v.is_empty() => v
+      _ => "static"
+    }
+    let link_mode = raw_link_mode.trim().to_owned().to_lower()
+    let sanitize_mode = @env.get_env_var("MBT_WGPU_NATIVE_SANITIZE")
+      .unwrap_or("")
+      .trim()
+      .to_owned()
+      .to_lower()
+    if link_mode != "dynamic" && link_mode != "static" {
+      fail("unsupported MBT_WGPU_LINK_MODE: " + link_mode)
+    }
+
+    let release = load_release_info()
+    let platform = detect_platform()
+    let arch = detect_arch()
+    let key = platform + ":" + arch
+    let asset = release.assets.get(key)
+
+    let link_configs : Array[Json] = []
+    if link_mode == "static" {
+      guard asset is Some(a) else {
+        fail(
+          "unsupported platform/arch for static wgpu-native: " +
+          platform +
+          "/" +
+          arch,
+        )
+      }
+      let base_dir = ensure_static_artifact(platform, release, a)
+      let cfg : Map[String, Json] = Map([])
+      cfg["package"] = Json::string(pkg("c"))
+      cfg["link_flags"] = Json::string(
+        static_link_flags(platform, base_dir, a, sanitize_mode),
+      )
+      link_configs.push(Json::object(cfg))
+    } else if !sanitize_mode.is_empty() {
+      let cfg : Map[String, Json] = Map([])
+      cfg["package"] = Json::string(pkg("c"))
+      cfg["link_flags"] = Json::string(
+        sanitizer_link_flags(sanitize_mode).join(" "),
+      )
+      link_configs.push(Json::object(cfg))
+    }
+
+    let vars : Map[String, Json] = Map([])
+    vars["WGPU_MBT_C_STUB_CC_FLAGS"] = Json::string(
+      stub_cc_flags(
+        platform,
+        release,
+        link_mode == "static",
+        asset,
+        sanitize_mode,
+      ),
+    )
+    let out : Map[String, Json] = Map([])
+    out["vars"] = Json::object(vars)
+    out["link_configs"] = Json::array(link_configs)
+    println(Json::object(out).stringify())
+  } catch {
+    BuildError(msg) => {
+      @stdio.stderr.text.write("Error: " + msg + "\n")
+      @env.exit(1)
+    }
+    err => {
+      @stdio.stderr.text.write("Error: " + err.to_string() + "\n")
+      @env.exit(1)
+    }
+  }
+}

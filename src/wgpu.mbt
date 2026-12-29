@@ -18,5 +18,5 @@
 /// This package used to live in a single large wgpu.mbt file. It is now split
 /// into domain files under src/ for maintainability:
 /// - wgpu_types.mbt: wrapper types / enums
-/// - wgpu_handles.mbt: generated handle methods (scripts/gen_wgpu_wrappers.py)
+/// - wgpu_handles.mbt: generated handle methods (scripts/gen_wgpu_wrappers.mbtx)
 /// - wgpu_instance.mbt, wgpu_device.mbt, wgpu_queue.mbt, ...: high-level APIs

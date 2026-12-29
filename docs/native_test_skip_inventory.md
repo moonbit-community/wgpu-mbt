@@ -17,7 +17,7 @@ suite and tracks the elimination waves still required to remove them.
   - [`src/tests_macos/moon.pkg`](../src/tests_macos/moon.pkg)
   - [`src/tests_linux/moon.pkg`](../src/tests_linux/moon.pkg)
   - [`src/tests_windows/moon.pkg`](../src/tests_windows/moon.pkg)
-- audit script: [`scripts/audit_native_test_suite.py`](../scripts/audit_native_test_suite.py)
+- audit script: [`scripts/audit_native_test_suite.mbtx`](../scripts/audit_native_test_suite.mbtx)
 - CI matrix: Linux, macOS, Windows in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 
 ## Current CI Policy Goal
@@ -33,7 +33,7 @@ For `wgpu_mbt-66w.5`, a green run must mean:
 The current skip inventory is produced by:
 
 ```bash
-python3 scripts/audit_native_test_suite.py
+moon run --target native scripts/audit_native_test_suite.mbtx
 ```
 
 Current audit totals:

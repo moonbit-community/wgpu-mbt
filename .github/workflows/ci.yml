@@ -17,12 +17,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Audit native test registration
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/audit_native_test_suite.py --check-moon-pkg
-
       - name: Install system deps (Vulkan + bindgen)
         shell: bash
         run: |
@@ -69,6 +63,12 @@ jobs:
         shell: bash
         run: moon update
 
+      - name: Audit native test registration
+        shell: bash
+        run: |
+          set -euo pipefail
+          moon run --target native scripts/audit_native_test_suite.mbtx -- --check-moon-pkg
+
       - name: Lint (moon check)
         shell: bash
         run: moon check
@@ -79,10 +79,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          repo="$(node scripts/wgpu_native_release.js meta --field repo)"
-          tag="$(node scripts/wgpu_native_release.js meta --field tag)"
-          rev="$(node scripts/wgpu_native_release.js meta --field rev)"
-          asset="$(node scripts/wgpu_native_release.js asset --platform "$RUNNER_OS" --arch "$(uname -m)" --link-mode dynamic --field archive)"
+          repo="$(moon run --target native scripts/wgpu_native_release.mbtx -- meta --field repo)"
+          tag="$(moon run --target native scripts/wgpu_native_release.mbtx -- meta --field tag)"
+          rev="$(moon run --target native scripts/wgpu_native_release.mbtx -- meta --field rev)"
+          asset="$(moon run --target native scripts/wgpu_native_release.mbtx -- asset --platform "$RUNNER_OS" --arch "$(uname -m)" --link-mode dynamic --field archive)"
           artifact_root="$RUNNER_TEMP/wgpu-native-prebuilt"
           rm -rf "$artifact_root"
           mkdir -p "$artifact_root"
@@ -214,6 +214,12 @@ jobs:
         shell: bash
         run: moon update
 
+      - name: Audit native test registration
+        shell: bash
+        run: |
+          set -euo pipefail
+          moon run --target native scripts/audit_native_test_suite.mbtx -- --check-moon-pkg
+
       - name: Lint (moon check)
         shell: bash
         run: moon check
@@ -224,10 +230,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          repo="$(node scripts/wgpu_native_release.js meta --field repo)"
-          tag="$(node scripts/wgpu_native_release.js meta --field tag)"
-          rev="$(node scripts/wgpu_native_release.js meta --field rev)"
-          asset="$(node scripts/wgpu_native_release.js asset --platform "$RUNNER_OS" --arch "$(uname -m)" --link-mode dynamic --field archive)"
+          repo="$(moon run --target native scripts/wgpu_native_release.mbtx -- meta --field repo)"
+          tag="$(moon run --target native scripts/wgpu_native_release.mbtx -- meta --field tag)"
+          rev="$(moon run --target native scripts/wgpu_native_release.mbtx -- meta --field rev)"
+          asset="$(moon run --target native scripts/wgpu_native_release.mbtx -- asset --platform "$RUNNER_OS" --arch "$(uname -m)" --link-mode dynamic --field archive)"
           artifact_root="$RUNNER_TEMP/wgpu-native-prebuilt"
           rm -rf "$artifact_root"
           mkdir -p "$artifact_root"
@@ -276,8 +282,8 @@ jobs:
           export MBT_WGPU_ASAN_CLANG="$asan_clang"
           export MBT_WGPU_ASAN_DYLD_INSERT_LIBRARIES="$asan_dylib"
           export SDKROOT="$asan_sdk_root"
-          scripts/run_native_asan_tests.sh src/tests/wgpu_managed_lifecycle_test.mbt
-          scripts/run_native_asan_tests.sh \
+          moon run --target native scripts/run_native_asan_tests.mbtx -- src/tests/wgpu_managed_lifecycle_test.mbt
+          moon run --target native scripts/run_native_asan_tests.mbtx -- \
             src/tests/wgpu_lifecycle_helper_test.mbt \
             'wgpu_lifecycle_helper_test.mbt:0-6' \
             'wgpu_report_leak_check_test.mbt:1-4'
@@ -517,9 +523,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Stop"
-          $repo = node scripts/wgpu_native_release.js meta --field repo
-          $tag = node scripts/wgpu_native_release.js meta --field tag
-          $rev = node scripts/wgpu_native_release.js meta --field rev
+          $repo = moon run --target native scripts/wgpu_native_release.mbtx -- meta --field repo
+          $tag = moon run --target native scripts/wgpu_native_release.mbtx -- meta --field tag
+          $rev = moon run --target native scripts/wgpu_native_release.mbtx -- meta --field rev
           $artifactRoot = Join-Path $env:RUNNER_TEMP "wgpu-native-prebuilt"
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $artifactRoot
           New-Item -ItemType Directory -Force -Path $artifactRoot | Out-Null
@@ -534,7 +540,7 @@ jobs:
           if ([string]::IsNullOrEmpty($arch)) {
             throw "PROCESSOR_ARCHITECTURE is empty"
           }
-          $asset = node scripts/wgpu_native_release.js asset --platform $env:RUNNER_OS --arch $arch --link-mode dynamic --field archive
+          $asset = moon run --target native scripts/wgpu_native_release.mbtx -- asset --platform $env:RUNNER_OS --arch $arch --link-mode dynamic --field archive
           gh release download -R $repo $tag -p $asset -D $artifactRoot
           Expand-Archive -Path (Join-Path $artifactRoot $asset) -DestinationPath $artifactRoot -Force
           $dllPath = Join-Path $artifactRoot "lib\\wgpu_native.dll"

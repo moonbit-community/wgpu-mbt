@@ -1,0 +1,374 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/hashset",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+fn norm_ws(s : String) -> String {
+  let buf = StringBuilder()
+  let mut in_ws = false
+  let mut started = false
+  for c in s {
+    if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+      if started {
+        in_ws = true
+      }
+    } else {
+      if in_ws {
+        buf.write_char(' ')
+        in_ws = false
+      }
+      buf.write_char(c)
+      started = true
+    }
+  }
+  buf.to_string()
+}
+
+///|
+fn collect_multiline_protos(
+  lines : Array[String],
+  is_start : (String) -> Bool,
+) -> Array[String] {
+  let protos : Array[String] = []
+  let mut cur : Array[String]? = None
+  for line in lines {
+    match cur {
+      None =>
+        if is_start(line) {
+          let trimmed = line.trim().to_owned()
+          if line.contains(";") {
+            protos.push(trimmed)
+          } else {
+            cur = Some([trimmed])
+          }
+        }
+      Some(parts) => {
+        parts.push(line.trim().to_owned())
+        if line.contains(";") {
+          protos.push(parts.join(" "))
+          cur = None
+        }
+      }
+    }
+  }
+  protos
+}
+
+///|
+fn strip_attrs(proto : String) -> String {
+  let s = proto
+    .replace_all(old="WGPU_FUNCTION_ATTRIBUTE", new="")
+    .replace_all(old="WGPU_EXPORT", new="")
+  norm_ws(s)
+}
+
+///|
+fn is_ident_start(c : Char) -> Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+///|
+fn is_ident_cont(c : Char) -> Bool {
+  is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+///|
+fn parse_func(
+  proto_raw : String,
+  re_name : @string.Regex,
+) -> (String, String, String)? {
+  let trimmed = proto_raw.trim().to_owned()
+  guard trimmed.strip_suffix(";") is Some(no_semi) else { return None }
+  let proto = no_semi.trim().to_owned()
+  guard re_name.execute(proto) is Some(m) else { return None }
+  guard m.group(1) is Some(name_view) else { return None }
+  let name = name_view.to_owned()
+  let ret = m.before().trim().to_owned()
+  let after = m.after().trim().to_owned()
+  guard after.strip_suffix(")") is Some(args_view) else { return None }
+  let args = args_view.trim().to_owned()
+  Some((ret, name, args))
+}
+
+///|
+fn split_args(args : String) -> Array[String] {
+  if args.is_empty() || args == "void" {
+    return []
+  }
+  let out : Array[String] = []
+  let cur = StringBuilder()
+  let mut depth = 0
+  for ch in args {
+    if ch == '(' {
+      depth = depth + 1
+      cur.write_char(ch)
+    } else if ch == ')' {
+      depth = depth - 1
+      cur.write_char(ch)
+    } else if ch == ',' && depth == 0 {
+      let part = cur.to_string().trim().to_owned()
+      if !part.is_empty() {
+        out.push(part)
+      }
+      cur.reset()
+    } else {
+      cur.write_char(ch)
+    }
+  }
+  let tail = cur.to_string().trim().to_owned()
+  if !tail.is_empty() {
+    out.push(tail)
+  }
+  out
+}
+
+///|
+fn is_c_keyword(ident : String) -> Bool {
+  match ident {
+    "const"
+    | "volatile"
+    | "struct"
+    | "enum"
+    | "signed"
+    | "unsigned"
+    | "short"
+    | "long"
+    | "int"
+    | "float"
+    | "double"
+    | "void"
+    | "WGPU_NULLABLE" => true
+    _ => false
+  }
+}
+
+///|
+fn arg_name(arg : String) -> String? {
+  let idents : Array[String] = []
+  let cur = StringBuilder()
+  let mut in_ident = false
+  for ch in arg {
+    if in_ident {
+      if is_ident_cont(ch) {
+        cur.write_char(ch)
+      } else {
+        idents.push(cur.to_string())
+        cur.reset()
+        in_ident = false
+      }
+    } else if is_ident_start(ch) {
+      cur.write_char(ch)
+      in_ident = true
+    }
+  }
+  if in_ident {
+    idents.push(cur.to_string())
+  }
+  let mut i = idents.length() - 1
+  while i >= 0 {
+    let ident = idents[i]
+    if !is_c_keyword(ident) {
+      return Some(ident)
+    }
+    i = i - 1
+  }
+  None
+}
+
+///|
+fn emit_wrapper(ret : String, name : String, args : String) -> String {
+  let arg_list = split_args(args)
+  let arg_names : Array[String] = []
+  for a in arg_list {
+    match arg_name(a) {
+      Some(n) => arg_names.push(n)
+      None => abort("cannot extract arg name from: " + a)
+    }
+  }
+  let call_args = arg_names.join(", ")
+  let params = if args.is_empty() { "void" } else { args }
+  let typedef_line = "typedef " +
+    ret +
+    " (*mbt_pfn_" +
+    name +
+    ")(" +
+    params +
+    ");"
+  let static_line = "static mbt_pfn_" + name + " mbt_real_" + name + " = NULL;"
+  let sig_line = ret + " " + name + "(" + params + ") {"
+  let load_lines = "  if (!mbt_real_" +
+    name +
+    ") {\n" +
+    "    mbt_real_" +
+    name +
+    " = (mbt_pfn_" +
+    name +
+    ")mbt_wgpu_sym(\"" +
+    name +
+    "\");\n" +
+    "  }\n"
+  let call_line = if ret == "void" {
+    "  mbt_real_" + name + "(" + call_args + ");\n"
+  } else {
+    "  return mbt_real_" + name + "(" + call_args + ");\n"
+  }
+  typedef_line +
+  "\n" +
+  static_line +
+  "\n" +
+  sig_line +
+  "\n" +
+  load_lines +
+  call_line +
+  "}\n"
+}
+
+///|
+async fn find_repo_root() -> String {
+  let roots : Array[String] = []
+  if @env.current_dir() is Some(cwd) {
+    roots.push(cwd)
+  }
+  let args = @env.args()
+  if !args.is_empty() {
+    let exe = args[0]
+    match exe.find("/_build/") {
+      Some(idx) => roots.push(exe[:idx].to_owned())
+      None =>
+        match exe.find("\\_build\\") {
+          Some(idx) => roots.push(exe[:idx].to_owned())
+          None => ()
+        }
+    }
+  }
+  for start in roots {
+    let mut cur = @path.Path(start)
+    for _ in 0..<16 {
+      if @fs.exists((cur / @path.Path("moon.mod")).to_string()) &&
+        @fs.exists((cur / @path.Path("src/c/webgpu.h")).to_string()) {
+        return cur.to_string()
+      }
+      let parent = cur.dirname()
+      if parent == cur {
+        break
+      }
+      cur = parent
+    }
+  }
+  @stdio.stderr.text.write("error: could not locate repository root\n")
+  @env.exit(1)
+  ""
+}
+
+///|
+fn split_lines(text : String) -> Array[String] {
+  let out : Array[String] = []
+  for part in text.split("\n") {
+    let s = part.to_owned()
+    match s.strip_suffix("\r") {
+      Some(v) => out.push(v.to_owned())
+      None => out.push(s)
+    }
+  }
+  out
+}
+
+///|
+fn main {
+  try {
+    let argv = @env.args()
+    if argv.length() > 1 && (argv[1] == "--help" || argv[1] == "-h") {
+      println("usage: moon run --target native scripts/gen_wgpu_dyn.mbtx")
+      return
+    }
+    let repo = find_repo_root()
+    let webgpu_h = (@path.Path(repo) / @path.Path("src/c/webgpu.h")).to_string()
+    let wgpu_h = (@path.Path(repo) / @path.Path("src/c/wgpu_native_shim.h")).to_string()
+    let out_c = (@path.Path(repo) / @path.Path("src/c/wgpu_dyn.c")).to_string()
+
+    let re_export_start = @string.Regex("^WGPU_EXPORT\\b")
+    let re_wgpu_start = @string.Regex(
+      "^[[:space:]]*[A-Za-z_].*\\bwgpu[A-Za-z0-9_]+[[:space:]]*\\(.*$",
+    )
+    let re_func_name = @string.Regex("\\b(wgpu[A-Za-z0-9_]+)[[:space:]]*\\(")
+
+    let webgpu_lines = split_lines(@fs.read_text(webgpu_h))
+    let webgpu_protos = collect_multiline_protos(webgpu_lines, fn(l) {
+      re_export_start.execute(l) is Some(_)
+    })
+    let wgpu_lines = split_lines(@fs.read_text(wgpu_h))
+    let wgpu_protos = collect_multiline_protos(wgpu_lines, fn(l) {
+      re_wgpu_start.execute(l) is Some(_)
+    })
+
+    let all_protos : Array[String] = []
+    for p in webgpu_protos {
+      all_protos.push(strip_attrs(p))
+    }
+    for p in wgpu_protos {
+      all_protos.push(norm_ws(p))
+    }
+
+    let seen : @hashset.HashSet[String] = @hashset.HashSet([])
+    let funcs : Array[(String, String, String)] = []
+    for proto in all_protos {
+      match parse_func(proto, re_func_name) {
+        Some((ret, name, args)) =>
+          if !seen.contains(name) {
+            seen.insert(name)
+            funcs.push((ret, name, args))
+          }
+        None => ()
+      }
+    }
+
+    let buf = StringBuilder()
+    buf.write_string(
+      "// Auto-generated by scripts/gen_wgpu_dyn.mbtx. DO NOT EDIT.\n" +
+      "//\n" +
+      "// This file provides a dependency-friendly implementation of the WebGPU C API:\n" +
+      "// we export `wgpu*` symbols from our Moon native-stub archive, and forward them\n" +
+      "// to `libwgpu_native` loaded at runtime (dlopen+dlsym).\n" +
+      "//\n" +
+      "// Motivation: Moon currently resolves relative native include/link flags from the\n" +
+      "// consumer workspace root and does not reliably propagate dependency link flags.\n" +
+      "// By avoiding link-time references to wgpu-native, consumer builds work without\n" +
+      "// extra configuration.\n" +
+      "//\n" +
+      "// Runtime override: set `MBT_WGPU_NATIVE_LIB` to an absolute path to the dynamic\n" +
+      "// library, e.g. `/path/to/libwgpu_native.dylib`.\n" +
+      "\n" +
+      "#include \"wgpu_native_shim.h\"\n" +
+      "#include \"wgpu_dynload.h\"\n" +
+      "\n" +
+      "#if !MBT_WGPU_STATIC_LINK\n" +
+      "\n" +
+      "static void *mbt_wgpu_sym(const char *name) {\n" +
+      "  return mbt_wgpu_native_sym_required(name);\n" +
+      "}\n" +
+      "\n",
+    )
+    for item in funcs {
+      let (ret, name, args) = item
+      buf.write_string(emit_wrapper(ret, name, args))
+    }
+    buf.write_string("#endif\n")
+
+    @fs.write_text(out_c, buf.to_string(), create_mode=CreateOrTruncate)
+    println(
+      "generated " + out_c + " (" + funcs.length().to_string() + " functions)",
+    )
+  } catch {
+    err => {
+      @stdio.stderr.text.write("error: " + err.to_string() + "\n")
+      @env.exit(1)
+    }
+  }
+}

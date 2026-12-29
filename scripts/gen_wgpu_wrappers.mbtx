@@ -1,0 +1,892 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/hashset",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+const TYPES_BEGIN : String = "// --- BEGIN GENERATED WEBGPU HANDLE TYPES ---"
+
+///|
+const TYPES_END : String = "// --- END GENERATED WEBGPU HANDLE TYPES ---"
+
+///|
+const METHODS_BEGIN : String = "// --- BEGIN GENERATED WEBGPU HANDLE METHODS ---"
+
+///|
+const METHODS_END : String = "// --- END GENERATED WEBGPU HANDLE METHODS ---"
+
+///|
+struct Param {
+  name : String
+  ty : String
+}
+
+///|
+struct ExternFn {
+  name : String
+  params : Array[Param]
+  ret : String
+}
+
+///|
+fn is_skip_generated_struct(wrapper : String) -> Bool {
+  match wrapper {
+    "Surface"
+    | "SurfaceTexture"
+    | "GlobalReport"
+    | "InstanceCapabilities"
+    | "WaitAnyResult" => true
+    _ => false
+  }
+}
+
+///|
+fn wrapper_name_for_handle_type(wgpu_handle_ty : String) -> String {
+  let base = match wgpu_handle_ty.strip_prefix("WGPU") {
+    Some(v) => v.to_owned()
+    None => wgpu_handle_ty
+  }
+  match base {
+    "RenderPassEncoder" => "RenderPass"
+    "ComputePassEncoder" => "ComputePass"
+    _ => base
+  }
+}
+
+///|
+fn is_upper(c : Char) -> Bool {
+  c >= 'A' && c <= 'Z'
+}
+
+///|
+fn is_lower(c : Char) -> Bool {
+  c >= 'a' && c <= 'z'
+}
+
+///|
+fn is_digit(c : Char) -> Bool {
+  c >= '0' && c <= '9'
+}
+
+///|
+fn snake_case(name : String) -> String {
+  // Pass 1: ([a-z0-9])([A-Z]) -> \1_\2
+  let c1 = name.to_array()
+  let b1 = StringBuilder()
+  let n1 = c1.length()
+  for i = 0; i < n1; i = i + 1 {
+    b1.write_char(c1[i])
+    if (is_lower(c1[i]) || is_digit(c1[i])) && i + 1 < n1 && is_upper(c1[i + 1]) {
+      b1.write_char('_')
+    }
+  }
+  // Pass 2: ([A-Z]+)([A-Z][a-z]) -> \1_\2
+  let c2 = b1.to_string().to_array()
+  let b2 = StringBuilder()
+  let n2 = c2.length()
+  for i = 0; i < n2; i = i + 1 {
+    b2.write_char(c2[i])
+    if is_upper(c2[i]) &&
+      i + 2 < n2 &&
+      is_upper(c2[i + 1]) &&
+      is_lower(c2[i + 2]) {
+      b2.write_char('_')
+    }
+  }
+  b2.to_string().to_lower()
+}
+
+///|
+fn is_unsupported_type(ty : String) -> Bool {
+  if ty == "UnitPtr" || ty == "UIntPtr" {
+    return true
+  }
+  ty.contains("WGPUStringView") || ty.contains("CallbackInfo")
+}
+
+///|
+fn extract_extern_fns_from_webgpu_capi(text : String) -> Array[ExternFn] raise {
+  let out : Array[ExternFn] = []
+  let re_fn = @string.Regex(
+    "pub[[:space:]]+extern[[:space:]]+\"C\"[[:space:]]+fn[[:space:]]+([A-Za-z0-9_]+)[[:space:]]*\\((.*?)\\)[[:space:]]*->[[:space:]]*([^=\\n]+?)[[:space:]]*=[[:space:]]*\"[^\"]+\"",
+  )
+  let re_param = @string.Regex(
+    "([A-Za-z0-9_]+)[[:space:]]*:[[:space:]]*([A-Za-z0-9_]+)",
+  )
+  for m in re_fn.find(text) {
+    if m.group(1) is Some(name_v) &&
+      m.group(2) is Some(params_v) &&
+      m.group(3) is Some(ret_v) {
+      let params : Array[Param] = []
+      for pm in re_param.find(params_v) {
+        if pm.group(1) is Some(pn) && pm.group(2) is Some(pt) {
+          params.push(Param::{ name: pn.to_owned(), ty: pt.to_owned(), })
+        }
+      }
+      out.push(ExternFn::{
+        name: name_v.to_owned(),
+        params,
+        ret: ret_v.trim().to_owned(),
+      })
+    }
+  }
+  out
+}
+
+///|
+fn handle_types_from_fns(
+  fns : Array[ExternFn],
+) -> @hashset.HashSet[String] raise {
+  let handles : @hashset.HashSet[String] = @hashset.HashSet([])
+  let re = @string.Regex("^wgpu([A-Za-z0-9]+)(AddRef|Release)$")
+  for f in fns {
+    if re.execute(f.name) is Some(m) && m.group(1) is Some(h) {
+      handles.insert("WGPU" + h.to_owned())
+    }
+  }
+  handles
+}
+
+///|
+fn parse_existing_wrapper_structs(text : String) -> Map[String, String] raise {
+  let out : Map[String, String] = Map([])
+  let re = @string.Regex(
+    "pub[[:space:]]+struct[[:space:]]+([A-Za-z0-9_]+)[[:space:]]*\\{[[:space:]]*raw[[:space:]]*:[[:space:]]*(@c\\.[A-Za-z0-9_]+)",
+  )
+  for m in re.find(text) {
+    if m.group(1) is Some(w) && m.group(2) is Some(raw) {
+      out[raw.to_owned()] = w.to_owned()
+    }
+  }
+  out
+}
+
+///|
+fn parse_existing_methods(
+  text : String,
+) -> Map[String, @hashset.HashSet[String]] raise {
+  let out : Map[String, @hashset.HashSet[String]] = Map([])
+  let re = @string.Regex(
+    "pub[[:space:]]+fn[[:space:]]+([A-Za-z0-9_]+)::([A-Za-z0-9_]+)[[:space:]]*\\(",
+  )
+  for m in re.find(text) {
+    if m.group(1) is Some(t_v) && m.group(2) is Some(m_v) {
+      let t = t_v.to_owned()
+      let set = match out.get(t) {
+        Some(s) => s
+        None => {
+          let s : @hashset.HashSet[String] = @hashset.HashSet([])
+          out[t] = s
+          s
+        }
+      }
+      set.insert(m_v.to_owned())
+    }
+  }
+  out
+}
+
+///|
+fn replace_marked_section(
+  text : String,
+  begin : String,
+  end : String,
+  new_inner : String,
+) -> String {
+  guard text.find(begin) is Some(b) else {
+    abort("missing begin marker: " + begin)
+  }
+  guard text.find(end) is Some(e) else { abort("missing end marker: " + end) }
+  if e < b {
+    abort("invalid marker order: " + begin + " / " + end)
+  }
+  let after_b = text[b:].to_owned()
+  guard after_b.find("\n") is Some(rel_nl) else {
+    abort("begin marker is not followed by newline")
+  }
+  let b_line_end = b + rel_nl
+  let before_e = text[:e].to_owned()
+  guard before_e.rev_find("\n") is Some(e_line_start) else {
+    abort("end marker is not preceded by newline")
+  }
+  text[:b_line_end + 1].to_owned() +
+  new_inner +
+  text[e_line_start + 1:].to_owned()
+}
+
+///|
+fn sorted_handles(handles : @hashset.HashSet[String]) -> Array[String] {
+  let arr : Array[String] = []
+  for h in handles {
+    arr.push(h)
+  }
+  arr.sort_by(fn(a, b) { a.lexical_compare(b) })
+  arr
+}
+
+///|
+fn gen_structs(
+  handle_types : @hashset.HashSet[String],
+  existing_structs : Map[String, String],
+) -> String {
+  let existing_wrapper_names : @hashset.HashSet[String] = @hashset.HashSet([])
+  for _, w in existing_structs {
+    existing_wrapper_names.insert(w)
+  }
+  let blocks : Array[String] = []
+  for h in sorted_handles(handle_types) {
+    let wrapper = wrapper_name_for_handle_type(h)
+    if is_skip_generated_struct(wrapper) ||
+      existing_wrapper_names.contains(wrapper) {
+      continue
+    }
+    blocks.push(
+      "///|\npub struct " + wrapper + " {\n  raw : @c." + wrapper + "\n}",
+    )
+  }
+  if blocks.is_empty() {
+    return ""
+  }
+  blocks.join("\n") + "\n"
+}
+
+///|
+fn mbt_type_for_param(
+  ty : String,
+  handle_types : @hashset.HashSet[String],
+) -> (String, Bool) {
+  if handle_types.contains(ty) {
+    return (wrapper_name_for_handle_type(ty), true)
+  }
+  if ty == "UnitPtr" || ty == "UIntPtr" || ty.has_prefix("WGPU") {
+    return ("@c." + ty, false)
+  }
+  (ty, false)
+}
+
+///|
+fn mbt_type_for_return(
+  ty : String,
+  handle_types : @hashset.HashSet[String],
+) -> (String, String?) {
+  if handle_types.contains(ty) {
+    let wrapper = wrapper_name_for_handle_type(ty)
+    return (wrapper, Some(wrapper))
+  }
+  if ty == "UnitPtr" || ty == "UIntPtr" || ty.has_prefix("WGPU") {
+    return ("@c." + ty, None)
+  }
+  (ty, None)
+}
+
+///|
+fn alloc_method_name(
+  existing_methods : Map[String, @hashset.HashSet[String]],
+  recv_wrapper : String,
+  desired : String,
+) -> String {
+  let used = match existing_methods.get(recv_wrapper) {
+    Some(s) => s
+    None => {
+      let s : @hashset.HashSet[String] = @hashset.HashSet([])
+      existing_methods[recv_wrapper] = s
+      s
+    }
+  }
+  let mut mname = desired
+  while used.contains(mname) {
+    mname = mname + "_raw"
+  }
+  used.insert(mname)
+  mname
+}
+
+///|
+fn has_method(
+  existing_methods : Map[String, @hashset.HashSet[String]],
+  recv_wrapper : String,
+  name : String,
+) -> Bool {
+  match existing_methods.get(recv_wrapper) {
+    Some(s) => s.contains(name)
+    None => false
+  }
+}
+
+///|
+fn special_case(
+  f : ExternFn,
+  recv_wrapper : String,
+  op_camel : String,
+  existing_methods : Map[String, @hashset.HashSet[String]],
+) -> String? {
+  if op_camel == "SetLabel" ||
+    op_camel == "InsertDebugMarker" ||
+    op_camel == "PushDebugGroup" {
+    let (desired, helper_suffix) = match op_camel {
+      "SetLabel" => ("set_label", "set_label_utf8")
+      "InsertDebugMarker" => ("insert_debug_marker", "insert_debug_marker_utf8")
+      _ => ("push_debug_group", "push_debug_group_utf8")
+    }
+    if has_method(existing_methods, recv_wrapper, desired) {
+      return Some("")
+    }
+    let helper = snake_case(recv_wrapper) + "_" + helper_suffix
+    let mname = alloc_method_name(existing_methods, recv_wrapper, desired)
+    return Some(
+      "///|\npub fn " +
+      recv_wrapper +
+      "::" +
+      mname +
+      "(\n  self : " +
+      recv_wrapper +
+      ",\n  label : String,\n) -> Unit {\n  let bytes = label.to_bytes()\n  @c." +
+      helper +
+      "(self.raw, bytes, bytes.length().to_uint64())\n}",
+    )
+  }
+
+  if op_camel == "SetBindGroup" {
+    let desired = "set_bind_group"
+    if has_method(existing_methods, recv_wrapper, desired) {
+      return Some("")
+    }
+    let helper = snake_case(recv_wrapper) + "_set_bind_group"
+    let mname = alloc_method_name(existing_methods, recv_wrapper, desired)
+    return Some(
+      "///|\npub fn " +
+      recv_wrapper +
+      "::" +
+      mname +
+      "(\n  self : " +
+      recv_wrapper +
+      ",\n  index : UInt,\n  group : BindGroup,\n  dynamic_offsets : Array[UInt],\n) -> Unit {\n  @c." +
+      helper +
+      "(self.raw, index, group.raw, dynamic_offsets)\n}",
+    )
+  }
+
+  if op_camel == "SetImmediates" {
+    let desired = "set_immediates"
+    if has_method(existing_methods, recv_wrapper, desired) {
+      return Some("")
+    }
+    if recv_wrapper == "ComputePass" {
+      let mname = alloc_method_name(existing_methods, recv_wrapper, desired)
+      return Some(
+        "///|\npub fn " +
+        recv_wrapper +
+        "::" +
+        mname +
+        "(\n  self : " +
+        recv_wrapper +
+        ",\n  offset : UInt,\n  data : Bytes,\n) -> Unit {\n  @c.compute_pass_set_immediates_bytes(\n    self.raw,\n    offset,\n    data,\n    data.length().to_uint64(),\n  )\n}",
+      )
+    }
+    if recv_wrapper == "RenderPass" {
+      let mname = alloc_method_name(existing_methods, recv_wrapper, desired)
+      return Some(
+        "///|\npub fn " +
+        recv_wrapper +
+        "::" +
+        mname +
+        "(\n  self : " +
+        recv_wrapper +
+        ",\n  stages : UInt64,\n  offset : UInt,\n  data : Bytes,\n) -> Unit {\n  @c.render_pass_set_immediates_bytes(\n    self.raw,\n    stages,\n    offset,\n    data,\n    data.length().to_uint64(),\n  )\n}",
+      )
+    }
+    if recv_wrapper == "RenderBundleEncoder" {
+      let mname = alloc_method_name(existing_methods, recv_wrapper, desired)
+      return Some(
+        "///|\npub fn " +
+        recv_wrapper +
+        "::" +
+        mname +
+        "(\n  self : " +
+        recv_wrapper +
+        ",\n  stages : UInt64,\n  offset : UInt,\n  data : Bytes,\n) -> Unit {\n  @c.render_bundle_encoder_set_immediates_bytes(\n    self.raw,\n    stages,\n    offset,\n    data,\n    data.length().to_uint64(),\n  )\n}",
+      )
+    }
+  }
+
+  if f.name == "wgpuQueueWriteBuffer" &&
+    has_method(existing_methods, recv_wrapper, "write_buffer") {
+    return Some("")
+  }
+  if f.name == "wgpuQueueWriteTexture" &&
+    has_method(existing_methods, recv_wrapper, "write_texture_ptr") {
+    return Some("")
+  }
+
+  if f.name == "wgpuInstanceRequestAdapter" {
+    let desired = "request_adapter_sync_ptr"
+    if has_method(existing_methods, recv_wrapper, desired) {
+      return Some("")
+    }
+    let mname = alloc_method_name(existing_methods, recv_wrapper, desired)
+    return Some(
+      "///|\npub fn " +
+      recv_wrapper +
+      "::" +
+      mname +
+      "(\n  self : " +
+      recv_wrapper +
+      ",\n  options : @c.WGPURequestAdapterOptionsPtr,\n) -> Adapter {\n  Adapter::{ raw: @c.instance_request_adapter_sync_ptr(self.raw, options) }\n}",
+    )
+  }
+
+  if f.name == "wgpuAdapterRequestDevice" {
+    let desired = "request_device_sync_ptr"
+    if has_method(existing_methods, recv_wrapper, desired) {
+      return Some("")
+    }
+    let mname = alloc_method_name(existing_methods, recv_wrapper, desired)
+    return Some(
+      "///|\npub fn " +
+      recv_wrapper +
+      "::" +
+      mname +
+      "(\n  self : " +
+      recv_wrapper +
+      ",\n  instance : Instance,\n  descriptor : @c.WGPUDeviceDescriptorPtr,\n) -> Device {\n  Device::{ raw: @c.adapter_request_device_sync_ptr(instance.raw, self.raw, descriptor) }\n}",
+    )
+  }
+
+  if f.name == "wgpuQueueOnSubmittedWorkDone" {
+    let desired = "on_submitted_work_done_sync"
+    if has_method(existing_methods, recv_wrapper, desired) {
+      return Some("")
+    }
+    let mname = alloc_method_name(existing_methods, recv_wrapper, desired)
+    return Some(
+      "///|\npub fn " +
+      recv_wrapper +
+      "::" +
+      mname +
+      "(\n  self : " +
+      recv_wrapper +
+      ",\n  instance : Instance,\n) -> UInt {\n  @c.queue_on_submitted_work_done_sync(instance.raw, self.raw)\n}",
+    )
+  }
+
+  if f.name == "wgpuDevicePopErrorScope" {
+    let desired = "pop_error_scope_sync"
+    if has_method(existing_methods, recv_wrapper, desired) {
+      return Some("")
+    }
+    let mname = alloc_method_name(existing_methods, recv_wrapper, desired)
+    return Some(
+      "///|\npub fn " +
+      recv_wrapper +
+      "::" +
+      mname +
+      "(\n  self : " +
+      recv_wrapper +
+      ",\n  instance : Instance,\n) -> UInt {\n  @c.device_pop_error_scope_sync_u32(instance.raw, self.raw)\n}",
+    )
+  }
+
+  if f.name == "wgpuDeviceCreateComputePipelineAsync" {
+    let desired = "create_compute_pipeline_async_sync_ptr"
+    if has_method(existing_methods, recv_wrapper, desired) {
+      return Some("")
+    }
+    let mname = alloc_method_name(existing_methods, recv_wrapper, desired)
+    return Some(
+      "///|\npub fn " +
+      recv_wrapper +
+      "::" +
+      mname +
+      "(\n  self : " +
+      recv_wrapper +
+      ",\n  instance : Instance,\n  descriptor : @c.WGPUComputePipelineDescriptorPtr,\n) -> ComputePipeline {\n  ComputePipeline::{\n    raw: @c.device_create_compute_pipeline_async_sync_ptr(\n      instance.raw,\n      self.raw,\n      descriptor,\n    ),\n  }\n}",
+    )
+  }
+
+  if f.name == "wgpuDeviceCreateRenderPipelineAsync" {
+    let desired = "create_render_pipeline_async_sync_ptr"
+    if has_method(existing_methods, recv_wrapper, desired) {
+      return Some("")
+    }
+    let mname = alloc_method_name(existing_methods, recv_wrapper, desired)
+    return Some(
+      "///|\npub fn " +
+      recv_wrapper +
+      "::" +
+      mname +
+      "(\n  self : " +
+      recv_wrapper +
+      ",\n  instance : Instance,\n  descriptor : @c.WGPURenderPipelineDescriptorPtr,\n) -> RenderPipeline {\n  RenderPipeline::{\n    raw: @c.device_create_render_pipeline_async_sync_ptr(\n      instance.raw,\n      self.raw,\n      descriptor,\n    ),\n  }\n}",
+    )
+  }
+
+  if f.name == "wgpuShaderModuleGetCompilationInfo" {
+    let desired = "get_compilation_info_sync_status_u32"
+    if has_method(existing_methods, recv_wrapper, desired) {
+      return Some("")
+    }
+    let mname = alloc_method_name(existing_methods, recv_wrapper, desired)
+    return Some(
+      "///|\npub fn " +
+      recv_wrapper +
+      "::" +
+      mname +
+      "(\n  self : " +
+      recv_wrapper +
+      ",\n  instance : Instance,\n) -> UInt {\n  @c.shader_module_get_compilation_info_sync_status_u32(instance.raw, self.raw)\n}",
+    )
+  }
+
+  if f.name == "wgpuBufferMapAsync" ||
+    f.name == "wgpuBufferGetConstMappedRange" ||
+    f.name == "wgpuBufferGetMappedRange" {
+    if has_method(existing_methods, recv_wrapper, "map_read_sync") &&
+      has_method(existing_methods, recv_wrapper, "map_write_sync") {
+      return Some("")
+    }
+  }
+
+  None
+}
+
+///|
+fn gen_methods(
+  fns : Array[ExternFn],
+  handle_types : @hashset.HashSet[String],
+  existing_structs : Map[String, String],
+  existing_methods : Map[String, @hashset.HashSet[String]],
+) -> (String, Array[String]) {
+  let blocks : Array[String] = []
+  let skipped : Array[String] = []
+
+  let existing_wrapper_names : @hashset.HashSet[String] = @hashset.HashSet([])
+  for _, w in existing_structs {
+    existing_wrapper_names.insert(w)
+  }
+  for h in handle_types {
+    let w = wrapper_name_for_handle_type(h)
+    if !is_skip_generated_struct(w) {
+      existing_wrapper_names.insert(w)
+    }
+  }
+
+  for f in fns {
+    if !f.name.has_prefix("wgpu") || f.params.is_empty() {
+      continue
+    }
+    let recv_ty = f.params[0].ty
+    if !handle_types.contains(recv_ty) {
+      continue
+    }
+    let recv_wrapper = wrapper_name_for_handle_type(recv_ty)
+    if !existing_wrapper_names.contains(recv_wrapper) {
+      skipped.push(f.name)
+      continue
+    }
+    let base = match recv_ty.strip_prefix("WGPU") {
+      Some(v) => v.to_owned()
+      None => recv_ty
+    }
+    let op_camel = match f.name.strip_prefix("wgpu" + base) {
+      Some(v) => v.to_owned()
+      None => f.name
+    }
+    if op_camel.is_empty() {
+      skipped.push(f.name)
+      continue
+    }
+    let method_name = snake_case(op_camel)
+
+    match special_case(f, recv_wrapper, op_camel, existing_methods) {
+      Some(special) => {
+        if !special.is_empty() {
+          blocks.push(special)
+        }
+        continue
+      }
+      None => ()
+    }
+
+    let mut unsupported = is_unsupported_type(f.ret)
+    if !unsupported {
+      for p in f.params {
+        if is_unsupported_type(p.ty) {
+          unsupported = true
+          break
+        }
+      }
+    }
+    if unsupported {
+      skipped.push(f.name)
+      continue
+    }
+
+    let mname = alloc_method_name(existing_methods, recv_wrapper, method_name)
+    let sig_params : Array[String] = ["self : " + recv_wrapper]
+    let call_args : Array[String] = ["self.raw"]
+    for i = 1; i < f.params.length(); i = i + 1 {
+      let p = f.params[i]
+      let mut pname = snake_case(p.name)
+      if pname == "self" {
+        pname = "arg_self"
+      }
+      let (pty, is_handle) = mbt_type_for_param(p.ty, handle_types)
+      sig_params.push(pname + " : " + pty)
+      call_args.push(if is_handle { pname + ".raw" } else { pname })
+    }
+
+    let (ret_ty, ret_wrapper) = mbt_type_for_return(f.ret, handle_types)
+    let call = "@c." + f.name + "(" + call_args.join(", ") + ")"
+    let body = if ret_ty == "Unit" {
+      call
+    } else {
+      match ret_wrapper {
+        None => call
+        Some("Surface") =>
+          "Surface::{ raw: " + call + ", layer: @c.null_opaque_ptr() }"
+        Some(w) => w + "::{ raw: " + call + " }"
+      }
+    }
+
+    blocks.push(
+      "///|\npub fn " +
+      recv_wrapper +
+      "::" +
+      mname +
+      "(\n  " +
+      sig_params.join(",\n  ") +
+      ",\n) -> " +
+      ret_ty +
+      " {\n  " +
+      body +
+      "\n}",
+    )
+  }
+
+  if blocks.is_empty() {
+    return ("", skipped)
+  }
+  (blocks.join("\n") + "\n", skipped)
+}
+
+///|
+fn gen_spec_types(
+  handle_types : @hashset.HashSet[String],
+  existing_structs : Map[String, String],
+) -> String {
+  let existing_wrapper_names : @hashset.HashSet[String] = @hashset.HashSet([])
+  for _, w in existing_structs {
+    existing_wrapper_names.insert(w)
+  }
+  let blocks : Array[String] = []
+  for h in sorted_handles(handle_types) {
+    let w = wrapper_name_for_handle_type(h)
+    if is_skip_generated_struct(w) || existing_wrapper_names.contains(w) {
+      continue
+    }
+    blocks.push("///|\n#declaration_only\npub type " + w)
+  }
+  if blocks.is_empty() {
+    return ""
+  }
+  blocks.join("\n") + "\n"
+}
+
+///|
+fn gen_spec_methods(generated_methods_mbt : String) -> String raise {
+  let blocks : Array[String] = []
+  let re_fn = @string.Regex(
+    "pub[[:space:]]+fn[[:space:]]+([A-Za-z0-9_]+)::([A-Za-z0-9_]+)[[:space:]]*\\((.*?)\\)[[:space:]]*->[[:space:]]*([A-Za-z0-9_@\\.\\[\\]]+)[[:space:]]*\\{",
+  )
+  let re_param = @string.Regex(
+    "([A-Za-z0-9_]+)[[:space:]]*:[[:space:]]*([A-Za-z0-9_@\\.\\[\\]]+)",
+  )
+  for m in re_fn.find(generated_methods_mbt) {
+    if m.group(1) is Some(t_v) &&
+      m.group(2) is Some(fn_v) &&
+      m.group(3) is Some(params_v) &&
+      m.group(4) is Some(ret_v) {
+      let t = t_v.to_owned()
+      let fn_name = fn_v.to_owned()
+      let ret = ret_v.trim().to_owned()
+      let params : Array[String] = ["self : " + t]
+      for pm in re_param.find(params_v) {
+        if pm.group(1) is Some(pn_v) && pm.group(2) is Some(pt_v) {
+          let pn = pn_v.to_owned()
+          if pn == "self" {
+            continue
+          }
+          params.push(pn + " : " + pt_v.to_owned())
+        }
+      }
+      blocks.push(
+        "///|\n#declaration_only\ndeclare pub fn " +
+        t +
+        "::" +
+        fn_name +
+        "(\n  " +
+        params.join(",\n  ") +
+        ",\n) -> " +
+        ret,
+      )
+    }
+  }
+  if blocks.is_empty() {
+    return ""
+  }
+  blocks.join("\n") + "\n"
+}
+
+///|
+async fn find_repo_root() -> String {
+  let roots : Array[String] = []
+  if @env.current_dir() is Some(cwd) {
+    roots.push(cwd)
+  }
+  let args = @env.args()
+  if !args.is_empty() {
+    let exe = args[0]
+    match exe.find("/_build/") {
+      Some(idx) => roots.push(exe[:idx].to_owned())
+      None =>
+        match exe.find("\\_build\\") {
+          Some(idx) => roots.push(exe[:idx].to_owned())
+          None => ()
+        }
+    }
+  }
+  for start in roots {
+    let mut cur = @path.Path(start)
+    for _ in 0..<16 {
+      if @fs.exists((cur / @path.Path("moon.mod")).to_string()) &&
+        @fs.exists((cur / @path.Path("src/wgpu_handles.mbt")).to_string()) {
+        return cur.to_string()
+      }
+      let parent = cur.dirname()
+      if parent == cur {
+        break
+      }
+      cur = parent
+    }
+  }
+  @stdio.stderr.text.write("error: could not locate repository root\n")
+  @env.exit(1)
+  ""
+}
+
+///|
+fn main {
+  try {
+    let argv = @env.args()
+    if argv.length() > 1 && (argv[1] == "--help" || argv[1] == "-h") {
+      println("usage: moon run --target native scripts/gen_wgpu_wrappers.mbtx")
+      return
+    }
+    let root = find_repo_root()
+    let src_dir = (@path.Path(root) / @path.Path("src")).to_string()
+    let wgpu_mbt = (@path.Path(src_dir) / @path.Path("wgpu_handles.mbt")).to_string()
+    let wgpu_spec_handles = (@path.Path(src_dir) /
+    @path.Path("wgpu_spec_handles.mbt")).to_string()
+    let webgpu_capi = (@path.Path(root) / @path.Path("src/c/webgpu_capi.mbt")).to_string()
+
+    let webgpu_text = @fs.read_text(webgpu_capi)
+    let wgpu_text = @fs.read_text(wgpu_mbt)
+    let spec_text = @fs.read_text(wgpu_spec_handles)
+
+    let fns = extract_extern_fns_from_webgpu_capi(webgpu_text)
+    let handles = handle_types_from_fns(fns)
+
+    let impl_texts : Array[String] = []
+    let entries = @fs.readdir(src_dir, sort=true)
+    for entry in entries {
+      if !entry.has_suffix(".mbt") || entry.has_prefix("wgpu_spec") {
+        continue
+      }
+      let p = (@path.Path(src_dir) / @path.Path(entry)).to_string()
+      let mut t = @fs.read_text(p)
+      if entry == "wgpu_handles.mbt" {
+        t = replace_marked_section(t, TYPES_BEGIN, TYPES_END, "")
+        t = replace_marked_section(t, METHODS_BEGIN, METHODS_END, "")
+      }
+      impl_texts.push(t)
+    }
+    let impl_text = impl_texts.join("\n")
+
+    let existing_structs = parse_existing_wrapper_structs(impl_text)
+    let existing_methods = parse_existing_methods(impl_text)
+
+    let generated_structs = gen_structs(handles, existing_structs)
+    let (generated_methods, skipped) = gen_methods(
+      fns, handles, existing_structs, existing_methods,
+    )
+
+    let mut updated_wgpu = replace_marked_section(
+      wgpu_text,
+      TYPES_BEGIN,
+      TYPES_END,
+      generated_structs,
+    )
+    updated_wgpu = replace_marked_section(
+      updated_wgpu,
+      METHODS_BEGIN,
+      METHODS_END,
+      generated_methods,
+    )
+    @fs.write_text(wgpu_mbt, updated_wgpu, create_mode=CreateOrTruncate)
+
+    let spec_types = gen_spec_types(handles, existing_structs)
+    let spec_methods = gen_spec_methods(generated_methods)
+    let mut updated_spec = replace_marked_section(
+      spec_text,
+      TYPES_BEGIN,
+      TYPES_END,
+      spec_types,
+    )
+    updated_spec = replace_marked_section(
+      updated_spec,
+      METHODS_BEGIN,
+      METHODS_END,
+      spec_methods,
+    )
+    @fs.write_text(
+      wgpu_spec_handles,
+      updated_spec,
+      create_mode=CreateOrTruncate,
+    )
+
+    if !skipped.is_empty() {
+      let uniq_set : @hashset.HashSet[String] = @hashset.HashSet([])
+      for s in skipped {
+        uniq_set.insert(s)
+      }
+      let unique : Array[String] = []
+      for s in uniq_set {
+        unique.push(s)
+      }
+      unique.sort_by(fn(a, b) { a.lexical_compare(b) })
+      println(
+        "skipped " +
+        unique.length().to_string() +
+        " functions (need by-value struct helpers):",
+      )
+      let limit = if unique.length() < 50 { unique.length() } else { 50 }
+      for i = 0; i < limit; i = i + 1 {
+        println("- " + unique[i])
+      }
+      if unique.length() > 50 {
+        println("... and " + (unique.length() - 50).to_string() + " more")
+      }
+    }
+  } catch {
+    err => {
+      @stdio.stderr.text.write("error: " + err.to_string() + "\n")
+      @env.exit(1)
+    }
+  }
+}

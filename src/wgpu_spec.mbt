@@ -17,5 +17,5 @@
 ///
 /// This spec is split into multiple files:
 /// - wgpu_spec_core.mbt: declaration-only types + platform helpers
-/// - wgpu_spec_handles.mbt: generated handle methods (see scripts/gen_wgpu_wrappers.py)
+/// - wgpu_spec_handles.mbt: generated handle methods (see scripts/gen_wgpu_wrappers.mbtx)
 /// - wgpu_spec_extras.mbt: non-handle API declarations
