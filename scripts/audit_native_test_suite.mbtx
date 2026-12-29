@@ -1,0 +1,271 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/hashset",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+struct PackageAudit {
+  name : String
+  rel_dir : String
+  listed : @hashset.HashSet[String]
+  files : @hashset.HashSet[String]
+}
+
+///|
+fn PackageAudit::missing(self : PackageAudit) -> Array[String] {
+  let out : Array[String] = []
+  for f in self.files {
+    if !self.listed.contains(f) {
+      out.push(f)
+    }
+  }
+  out.sort_by(fn(a, b) { a.lexical_compare(b) })
+  out
+}
+
+///|
+fn PackageAudit::extra(self : PackageAudit) -> Array[String] {
+  let out : Array[String] = []
+  for f in self.listed {
+    if !self.files.contains(f) {
+      out.push(f)
+    }
+  }
+  out.sort_by(fn(a, b) { a.lexical_compare(b) })
+  out
+}
+
+///|
+async fn find_repo_root() -> String {
+  let roots : Array[String] = []
+  if @env.current_dir() is Some(cwd) {
+    roots.push(cwd)
+  }
+  let args = @env.args()
+  if !args.is_empty() {
+    let exe = args[0]
+    match exe.find("/_build/") {
+      Some(idx) => roots.push(exe[:idx].to_owned())
+      None =>
+        match exe.find("\\_build\\") {
+          Some(idx) => roots.push(exe[:idx].to_owned())
+          None => ()
+        }
+    }
+  }
+  for start in roots {
+    let mut cur = @path.Path(start)
+    for _ in 0..<16 {
+      if @fs.exists((cur / @path.Path("moon.mod")).to_string()) &&
+        @fs.exists((cur / @path.Path("src/tests/moon.pkg")).to_string()) {
+        return cur.to_string()
+      }
+      let parent = cur.dirname()
+      if parent == cur {
+        break
+      }
+      cur = parent
+    }
+  }
+  @stdio.stderr.text.write("error: could not locate repository root\n")
+  @env.exit(2)
+  ""
+}
+
+///|
+async fn listed_tests(moon_pkg_path : String) -> @hashset.HashSet[String] {
+  let text = @fs.read_text(moon_pkg_path)
+  let re = @string.Regex(
+    "\"([^\"]+_test\\.mbt)\"[[:space:]]*:[[:space:]]*\\[[[:space:]]*\"native\"[[:space:]]*\\]",
+  )
+  let out : @hashset.HashSet[String] = @hashset.HashSet([])
+  for m in re.find(text) {
+    if m.group(1) is Some(name) {
+      out.insert(name.to_owned())
+    }
+  }
+  out
+}
+
+///|
+async fn test_files(dir_path : String) -> @hashset.HashSet[String] {
+  let entries = @fs.readdir(dir_path)
+  let out : @hashset.HashSet[String] = @hashset.HashSet([])
+  for name in entries {
+    if name.has_suffix("_test.mbt") {
+      out.insert(name)
+    }
+  }
+  out
+}
+
+///|
+fn count_matches(re : @string.Regex, text : String) -> Int32 {
+  let mut count = 0
+  for _ in re.find(text) {
+    count = count + 1
+  }
+  count
+}
+
+///|
+async fn run_audit(root : String) -> Int32 {
+  let test_packages : Array[(String, String)] = [
+    ("common", "src/tests"),
+    ("macos", "src/tests_macos"),
+    ("linux", "src/tests_linux"),
+    ("windows", "src/tests_windows"),
+  ]
+  let audits : Array[PackageAudit] = []
+  for pair in test_packages {
+    let (name, rel_dir) = pair
+    let abs_dir = (@path.Path(root) / @path.Path(rel_dir)).to_string()
+    let pkg_file = (@path.Path(abs_dir) / @path.Path("moon.pkg")).to_string()
+    audits.push(PackageAudit::{
+      name,
+      rel_dir,
+      listed: listed_tests(pkg_file),
+      files: test_files(abs_dir),
+    })
+  }
+
+  let mut total_listed = 0
+  let mut total_files = 0
+  let mut total_missing = 0
+  let mut total_extra = 0
+  for audit in audits {
+    total_listed = total_listed + audit.listed.length()
+    total_files = total_files + audit.files.length()
+    total_missing = total_missing + audit.missing().length()
+    total_extra = total_extra + audit.extra().length()
+  }
+
+  println("# Native Test Suite Audit")
+  println("")
+  println("- test packages: " + audits.length().to_string())
+  println("- test files: " + total_files.to_string())
+  println("- moon.pkg native entries: " + total_listed.to_string())
+  println("- missing moon.pkg entries: " + total_missing.to_string())
+  println("- stale moon.pkg entries: " + total_extra.to_string())
+
+  println("")
+  println("## Package Registration")
+  for audit in audits {
+    println(
+      "- " +
+      audit.name +
+      ": " +
+      audit.rel_dir +
+      " (" +
+      audit.files.length().to_string() +
+      " files, " +
+      audit.listed.length().to_string() +
+      " native entries)",
+    )
+    for name in audit.missing() {
+      println("  - missing: " + audit.rel_dir + "/" + name)
+    }
+    for name in audit.extra() {
+      println("  - stale: " + audit.rel_dir + "/" + name)
+    }
+  }
+
+  let skip_patterns : Array[(String, @string.Regex)] = [
+    (
+      "skip_on_wgpu_error",
+      @string.Regex("\\bskip_on_wgpu_error[[:space:]]*\\("),
+    ),
+    ("skip_unless_macos", @string.Regex("\\bskip_unless_macos[[:space:]]*\\(")),
+    ("skip_unless_linux", @string.Regex("\\bskip_unless_linux[[:space:]]*\\(")),
+    (
+      "skipped_missing_optional_symbol",
+      @string.Regex("skipped \\(missing optional symbol\\)"),
+    ),
+  ]
+
+  println("")
+  println("## Skip Inventory")
+  for pat in skip_patterns {
+    let (pat_name, re) = pat
+    let hits : Array[(String, Int32)] = []
+    let mut total = 0
+    for pair in test_packages {
+      let (_, rel_dir) = pair
+      let abs_dir = (@path.Path(root) / @path.Path(rel_dir)).to_string()
+      let entries = @fs.readdir(abs_dir, sort=true)
+      for entry in entries {
+        if !entry.has_suffix("_test.mbt") {
+          continue
+        }
+        let file_path = (@path.Path(abs_dir) / @path.Path(entry)).to_string()
+        let count = count_matches(re, @fs.read_text(file_path))
+        if count > 0 {
+          hits.push((rel_dir + "/" + entry, count))
+          total = total + count
+        }
+      }
+    }
+    println(
+      "- " +
+      pat_name +
+      ": " +
+      total.to_string() +
+      " occurrence(s) across " +
+      hits.length().to_string() +
+      " file(s)",
+    )
+    for hit in hits {
+      let (file_name, count) = hit
+      println("  - " + file_name + ": " + count.to_string())
+    }
+  }
+
+  if total_missing > 0 || total_extra > 0 {
+    1
+  } else {
+    0
+  }
+}
+
+///|
+fn main {
+  try {
+    let argv = @env.args()
+    let mut check_moon_pkg = false
+    for i = 1; i < argv.length(); i = i + 1 {
+      let arg = argv[i]
+      if arg == "--check-moon-pkg" {
+        check_moon_pkg = true
+      } else if arg == "--help" || arg == "-h" {
+        println(
+          "usage: moon run --target native scripts/audit_native_test_suite.mbtx -- [--check-moon-pkg]",
+        )
+        println("")
+        println(
+          "Audit native test registration and skip-based success patterns.",
+        )
+        return
+      } else {
+        @stdio.stderr.text.write("unknown argument: " + arg + "\n")
+        @env.exit(2)
+      }
+    }
+
+    let root = find_repo_root()
+    let status = run_audit(root)
+    if check_moon_pkg && status != 0 {
+      @env.exit(status)
+    }
+  } catch {
+    err => {
+      @stdio.stderr.text.write("error: " + err.to_string() + "\n")
+      @env.exit(1)
+    }
+  }
+}

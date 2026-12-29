@@ -12,7 +12,7 @@ The binding surface lives in `src/c/webgpu_capi.mbt`.
 Symbol coverage is audited with:
 
 ```bash
-python3 scripts/audit_wgpu_capi_symbols.py
+moon run --target native scripts/audit_wgpu_capi_symbols.mbtx
 ```
 
 Most recent run (2026-02-02):

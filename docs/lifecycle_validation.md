@@ -23,8 +23,8 @@ reading the final report so release activity has been observed by `wgpu-native`.
 Use the helper script below for native blackbox tests:
 
 ```sh
-scripts/run_native_asan_tests.sh src/tests/wgpu_managed_lifecycle_test.mbt
-scripts/run_native_asan_tests.sh \
+moon run --target native scripts/run_native_asan_tests.mbtx -- src/tests/wgpu_managed_lifecycle_test.mbt
+moon run --target native scripts/run_native_asan_tests.mbtx -- \
   src/tests/wgpu_lifecycle_helper_test.mbt \
   'wgpu_lifecycle_helper_test.mbt:0-6'
 ```

@@ -1,0 +1,196 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/hashset",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+async fn find_default_repo_root() -> String {
+  let roots : Array[String] = []
+  if @env.current_dir() is Some(cwd) {
+    roots.push(cwd)
+  }
+  let args = @env.args()
+  if !args.is_empty() {
+    let exe = args[0]
+    match exe.find("/_build/") {
+      Some(idx) => roots.push(exe[:idx].to_owned())
+      None =>
+        match exe.find("\\_build\\") {
+          Some(idx) => roots.push(exe[:idx].to_owned())
+          None => ()
+        }
+    }
+  }
+  for start in roots {
+    let mut cur = @path.Path(start)
+    for _ in 0..<16 {
+      if @fs.exists((cur / @path.Path("moon.mod")).to_string()) &&
+        @fs.exists((cur / @path.Path("src/c/webgpu.h")).to_string()) {
+        return cur.to_string()
+      }
+      let parent = cur.dirname()
+      if parent == cur {
+        break
+      }
+      cur = parent
+    }
+  }
+  @env.current_dir().unwrap_or(".")
+}
+
+///|
+async fn extract_wgpu_symbols_from_headers(
+  paths : Array[String],
+) -> @hashset.HashSet[String] {
+  let re = @string.Regex("\\b(wgpu[A-Za-z0-9_]+)[[:space:]]*\\(")
+  let out : @hashset.HashSet[String] = @hashset.HashSet([])
+  for p in paths {
+    let text = @fs.read_text(p)
+    for m in re.find(text) {
+      if m.group(1) is Some(sym) {
+        out.insert(sym.to_owned())
+      }
+    }
+  }
+  out
+}
+
+///|
+async fn extract_wgpu_symbols_from_mbt(
+  paths : Array[String],
+) -> @hashset.HashSet[String] {
+  let re = @string.Regex("=[[:space:]]*\"(wgpu[A-Za-z0-9_]+)\"")
+  let out : @hashset.HashSet[String] = @hashset.HashSet([])
+  for p in paths {
+    let text = @fs.read_text(p)
+    for m in re.find(text) {
+      if m.group(1) is Some(sym) {
+        out.insert(sym.to_owned())
+      }
+    }
+  }
+  out
+}
+
+///|
+fn main {
+  try {
+    let argv = @env.args()
+    let mut repo_root : String? = None
+    let mut show_extra = false
+    let mut i = 1
+    while i < argv.length() {
+      let arg = argv[i]
+      if arg == "--show-extra" {
+        show_extra = true
+        i = i + 1
+      } else if arg == "--repo-root" {
+        if i + 1 >= argv.length() {
+          @stdio.stderr.text.write("missing value for --repo-root\n")
+          @env.exit(2)
+        }
+        repo_root = Some(argv[i + 1])
+        i = i + 2
+      } else if arg.strip_prefix("--repo-root=") is Some(val) {
+        repo_root = Some(val.to_owned())
+        i = i + 1
+      } else if arg == "--help" || arg == "-h" {
+        println(
+          "usage: moon run --target native scripts/audit_wgpu_capi_symbols.mbtx -- [--repo-root <path>] [--show-extra]",
+        )
+        return
+      } else {
+        @stdio.stderr.text.write("unknown argument: " + arg + "\n")
+        @env.exit(2)
+      }
+    }
+
+    let root = match repo_root {
+      Some(r) => {
+        let p = @path.Path(r)
+        if p.is_absolute() {
+          p.normalize().to_string()
+        } else {
+          match @env.current_dir() {
+            Some(cwd) => (@path.Path(cwd) / p).normalize().to_string()
+            None => p.normalize().to_string()
+          }
+        }
+      }
+      None => find_default_repo_root()
+    }
+
+    let headers : Array[String] = [
+      (@path.Path(root) / @path.Path("src/c/webgpu.h")).to_string(),
+      (@path.Path(root) / @path.Path("src/c/wgpu_native_shim.h")).to_string(),
+    ]
+    let mbt : Array[String] = [
+      (@path.Path(root) / @path.Path("src/c/webgpu_capi.mbt")).to_string(),
+    ]
+
+    let missing_paths : Array[String] = []
+    for p in headers {
+      if !@fs.exists(p) {
+        missing_paths.push(p)
+      }
+    }
+    for p in mbt {
+      if !@fs.exists(p) {
+        missing_paths.push(p)
+      }
+    }
+    if !missing_paths.is_empty() {
+      for p in missing_paths {
+        @stdio.stderr.text.write("missing file: " + p + "\n")
+      }
+      @env.exit(2)
+    }
+
+    let header_syms = extract_wgpu_symbols_from_headers(headers)
+    let mbt_syms = extract_wgpu_symbols_from_mbt(mbt)
+
+    let missing : Array[String] = []
+    for s in header_syms {
+      if !mbt_syms.contains(s) {
+        missing.push(s)
+      }
+    }
+    missing.sort_by(fn(a, b) { a.lexical_compare(b) })
+
+    let extra : Array[String] = []
+    for s in mbt_syms {
+      if !header_syms.contains(s) {
+        extra.push(s)
+      }
+    }
+    extra.sort_by(fn(a, b) { a.lexical_compare(b) })
+
+    println("header symbols: " + header_syms.length().to_string())
+    println("mbt symbols:    " + mbt_syms.length().to_string())
+    println("missing:        " + missing.length().to_string())
+    for s in missing {
+      println("- " + s)
+    }
+    if show_extra {
+      println("extra:          " + extra.length().to_string())
+      for s in extra {
+        println("+ " + s)
+      }
+    }
+
+    if !missing.is_empty() {
+      @env.exit(1)
+    }
+  } catch {
+    err => {
+      @stdio.stderr.text.write("error: " + err.to_string() + "\n")
+      @env.exit(1)
+    }
+  }
+}

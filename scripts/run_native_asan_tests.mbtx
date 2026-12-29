@@ -1,0 +1,246 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+async fn find_repo_root() -> String {
+  let roots : Array[String] = []
+  if @env.current_dir() is Some(cwd) {
+    roots.push(cwd)
+  }
+  let args = @env.args()
+  if !args.is_empty() {
+    let exe = args[0]
+    match exe.find("/_build/") {
+      Some(idx) => roots.push(exe[:idx].to_owned())
+      None =>
+        match exe.find("\\_build\\") {
+          Some(idx) => roots.push(exe[:idx].to_owned())
+          None => ()
+        }
+    }
+  }
+  for start in roots {
+    let mut cur = @path.Path(start)
+    for _ in 0..<16 {
+      if @fs.exists((cur / @path.Path("moon.mod")).to_string()) {
+        return cur.to_string()
+      }
+      let parent = cur.dirname()
+      if parent == cur {
+        break
+      }
+      cur = parent
+    }
+  }
+  @env.current_dir().unwrap_or(".")
+}
+
+///|
+async fn detect_uname_s() -> String {
+  if @path.sep == '\\' || @env.get_env_var("OS") == Some("Windows_NT") {
+    return "Windows"
+  }
+  let res = @process.run("uname", ["-s"], stdout=Collect, accepted_exit_code=code => {
+    code == 0
+  })
+  res.stdout_text().trim().to_owned()
+}
+
+///|
+fn main {
+  try {
+    let argv = @env.args()
+    if argv.length() < 2 {
+      @stdio.stderr.text.write(
+        "usage: moon run --target native scripts/run_native_asan_tests.mbtx -- <moon-test-target> [file:index-start-index-end ...]\n",
+      )
+      @env.exit(1)
+    }
+    if argv[1] == "--help" || argv[1] == "-h" {
+      println(
+        "usage: moon run --target native scripts/run_native_asan_tests.mbtx -- <moon-test-target> [file:index-start-index-end ...]",
+      )
+      return
+    }
+
+    let root = find_repo_root()
+    let target = argv[1]
+    let selectors : Array[String] = []
+    for i = 2; i < argv.length(); i = i + 1 {
+      selectors.push(argv[i])
+    }
+
+    let sanitize = match @env.get_env_var("MBT_WGPU_NATIVE_SANITIZE") {
+      Some(v) if !v.is_empty() => v
+      _ => "address"
+    }
+    if sanitize != "address" {
+      @stdio.stderr.text.write(
+        "unsupported MBT_WGPU_NATIVE_SANITIZE=" + sanitize + "\n",
+      )
+      @env.exit(1)
+    }
+
+    let asan_clang = match @env.get_env_var("MBT_WGPU_ASAN_CLANG") {
+      Some(v) if !v.is_empty() => v
+      _ =>
+        match @env.get_env_var("CC") {
+          Some(v) if !v.is_empty() => v
+          _ => "clang"
+        }
+    }
+
+    let tmp_dir = @fs.tmpdir(prefix="wgpu_mbt_asan.")
+    let build_target_dir = (@path.Path(tmp_dir) / @path.Path("build")).to_string()
+    let mut exit_code = 0
+    errdefer @fs.remove(tmp_dir, recursive=true, allow_missing=true)
+
+    let build_env : Map[String, String] = Map([])
+    build_env["MBT_WGPU_NATIVE_SANITIZE"] = sanitize
+    let build_res = @process.run(
+      "moon",
+      [
+        "test", "--target", "native", "--build-only", "--target-dir", build_target_dir,
+        target,
+      ],
+      cwd=root,
+      extra_env=build_env,
+      stdout=Collect,
+      stderr=Inherit,
+      accepted_exit_code=fn(_) { true },
+    )
+    if build_res.exit_code != 0 {
+      exit_code = build_res.exit_code
+    } else {
+      let artifact_json = @json.parse(build_res.stdout_text())
+      guard artifact_json is Object(payload) &&
+        payload.get("artifacts_path") is Some(Array(paths)) &&
+        paths.length() == 1 &&
+        paths[0] is String(bin) else {
+        @stdio.stderr.text.write(
+          "expected exactly one artifact path in moon test output\n",
+        )
+        @fs.remove(tmp_dir, recursive=true, allow_missing=true)
+        @env.exit(1)
+        return
+      }
+
+      if !@fs.can_execute(bin) {
+        @stdio.stderr.text.write(
+          "MoonBit test artifact is not executable: " + bin + "\n",
+        )
+        exit_code = 1
+      } else {
+        let build_dir = @path.Path(bin).dirname()
+        let info_json_path = (build_dir /
+        @path.Path("__blackbox_test_info.json")).to_string()
+        let target_base = @path.Path(target).basename().to_owned()
+
+        let selector = if selectors.is_empty() {
+          let info_json = @json.parse(@fs.read_text(info_json_path))
+          guard info_json is Object(info_obj) &&
+            info_obj.get("tests") is Some(Object(tests_obj)) &&
+            tests_obj.get(target_base) is Some(Array(tests)) &&
+            !tests.is_empty() else {
+            @stdio.stderr.text.write(
+              "no tests registered for " + target_base + "\n",
+            )
+            @fs.remove(tmp_dir, recursive=true, allow_missing=true)
+            @env.exit(1)
+            return
+          }
+          target_base + ":0-" + tests.length().to_string()
+        } else {
+          selectors.join("/")
+        }
+
+        let uname_s = detect_uname_s()
+        let mut asan_opts = match @env.get_env_var("ASAN_OPTIONS") {
+          Some(v) if !v.is_empty() => v
+          _ => "abort_on_error=1"
+        }
+        if uname_s == "Darwin" && !asan_opts.contains("detect_leaks=") {
+          asan_opts = asan_opts + ":detect_leaks=0"
+        }
+        if uname_s == "Darwin" && !asan_opts.contains("verify_asan_link_order=") {
+          asan_opts = asan_opts + ":verify_asan_link_order=0"
+        }
+
+        let mut darwin_dyld = match
+          @env.get_env_var("MBT_WGPU_ASAN_DYLD_INSERT_LIBRARIES") {
+          Some(v) if !v.is_empty() => v
+          _ => @env.get_env_var("DYLD_INSERT_LIBRARIES").unwrap_or("")
+        }
+        if uname_s == "Darwin" && darwin_dyld.is_empty() {
+          let clang_res = @process.run(
+            asan_clang,
+            ["--print-resource-dir"],
+            stdout=Collect,
+            stderr=Inherit,
+            accepted_exit_code=fn(_) { true },
+          )
+          if clang_res.exit_code != 0 {
+            @stdio.stderr.text.write(
+              "failed to query clang resource dir using " + asan_clang + "\n",
+            )
+            @fs.remove(tmp_dir, recursive=true, allow_missing=true)
+            @env.exit(1)
+            return
+          }
+          let resource_dir = clang_res.stdout_text().trim().to_owned()
+          let asan_dylib = (@path.Path(resource_dir) /
+          @path.Path("lib/darwin/libclang_rt.asan_osx_dynamic.dylib")).to_string()
+          if !@fs.exists(asan_dylib) {
+            @stdio.stderr.text.write(
+              "failed to locate ASan runtime dylib at: " + asan_dylib + "\n",
+            )
+            @stdio.stderr.text.write(
+              "set MBT_WGPU_ASAN_DYLD_INSERT_LIBRARIES (or DYLD_INSERT_LIBRARIES) explicitly before running this script\n",
+            )
+            @fs.remove(tmp_dir, recursive=true, allow_missing=true)
+            @env.exit(1)
+            return
+          }
+          darwin_dyld = asan_dylib
+        }
+
+        let run_env : Map[String, String] = Map([])
+        run_env["MBT_WGPU_NATIVE_SANITIZE"] = sanitize
+        run_env["ASAN_OPTIONS"] = asan_opts
+        if !darwin_dyld.is_empty() {
+          run_env["DYLD_INSERT_LIBRARIES"] = darwin_dyld
+        }
+
+        let run_res = @process.run(
+          bin,
+          [selector],
+          cwd=root,
+          extra_env=run_env,
+          stdin=Inherit,
+          stdout=Inherit,
+          stderr=Inherit,
+          accepted_exit_code=fn(_) { true },
+        )
+        exit_code = run_res.exit_code
+      }
+    }
+
+    @fs.remove(tmp_dir, recursive=true, allow_missing=true)
+    if exit_code != 0 {
+      @env.exit(exit_code)
+    }
+  } catch {
+    err => {
+      @stdio.stderr.text.write("error: " + err.to_string() + "\n")
+      @env.exit(1)
+    }
+  }
+}

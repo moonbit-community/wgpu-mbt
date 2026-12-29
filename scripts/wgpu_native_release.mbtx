@@ -1,0 +1,247 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+async fn die(msg : String) -> Unit {
+  @stdio.stderr.text.write(msg + "\n")
+  @env.exit(1)
+}
+
+///|
+fn is_windows() -> Bool {
+  @path.sep == '\\' || @env.get_env_var("OS") == Some("Windows_NT")
+}
+
+///|
+fn normalize_platform(raw : String) -> String {
+  let value = raw.trim().to_owned().to_lower()
+  match value {
+    "linux" => "linux"
+    "darwin" | "macos" => "darwin"
+    "win32" | "windows" => "win32"
+    _ => value
+  }
+}
+
+///|
+fn normalize_arch(raw : String) -> String {
+  let value = raw.trim().to_owned().to_lower()
+  match value {
+    "x64" | "x86_64" | "amd64" => "x64"
+    "arm64" | "aarch64" => "arm64"
+    _ => value
+  }
+}
+
+///|
+async fn detect_host_platform() -> String {
+  if is_windows() {
+    return "win32"
+  }
+  let res = @process.run("uname", ["-s"], stdout=Collect, accepted_exit_code=code => {
+    code == 0
+  })
+  normalize_platform(res.stdout_text())
+}
+
+///|
+async fn detect_host_arch() -> String {
+  if is_windows() {
+    let raw = match @env.get_env_var("PROCESSOR_ARCHITEW6432") {
+      Some(v) if !v.trim().is_empty() => v
+      _ => @env.get_env_var("PROCESSOR_ARCHITECTURE").unwrap_or("AMD64")
+    }
+    return normalize_arch(raw)
+  }
+  let res = @process.run("uname", ["-m"], stdout=Collect, accepted_exit_code=code => {
+    code == 0
+  })
+  normalize_arch(res.stdout_text())
+}
+
+///|
+async fn find_manifest_path() -> String {
+  let rel = "scripts/wgpu_native_release.json"
+  if @env.get_env_var("MOON_MOD") is Some(mod_file) && !mod_file.is_empty() {
+    let candidate = (@path.Path(mod_file).dirname() / @path.Path(rel)).to_string()
+    if @fs.exists(candidate) {
+      return candidate
+    }
+  }
+  let roots : Array[String] = []
+  if @env.current_dir() is Some(cwd) {
+    roots.push(cwd)
+  }
+  let args = @env.args()
+  if !args.is_empty() {
+    let exe = args[0]
+    match exe.find("/_build/") {
+      Some(idx) => roots.push(exe[:idx].to_owned())
+      None =>
+        match exe.find("\\_build\\") {
+          Some(idx) => roots.push(exe[:idx].to_owned())
+          None => ()
+        }
+    }
+  }
+  for start in roots {
+    let mut cur = @path.Path(start)
+    for _ in 0..<16 {
+      let candidate = (cur / @path.Path(rel)).to_string()
+      if @fs.exists(candidate) {
+        return candidate
+      }
+      let parent = cur.dirname()
+      if parent == cur {
+        break
+      }
+      cur = parent
+    }
+  }
+  die("could not locate " + rel)
+  ""
+}
+
+///|
+fn print_json_value(v : Json) -> Unit {
+  match v {
+    String(s) => println(s)
+    True => println("true")
+    False => println("false")
+    Null => println("null")
+    Number(n, repr~) =>
+      match repr {
+        Some(r) => println(r)
+        None => println(n.to_string())
+      }
+    Array(_) | Object(_) => println(v.stringify())
+  }
+}
+
+///|
+fn main {
+  try {
+    let argv = @env.args()
+    let positionals : Array[String] = []
+    let options : Map[String, String] = Map([])
+    let mut i = 1
+    while i < argv.length() {
+      let arg = argv[i]
+      if arg == "--help" || arg == "-h" {
+        println(
+          "usage: moon run --target native scripts/wgpu_native_release.mbtx -- <meta|release|asset> [--field <name>] [--platform <os>] [--arch <arch>] [--link-mode <static|dynamic>]",
+        )
+        return
+      }
+      if arg.has_prefix("--") {
+        let key = arg[2:].to_owned()
+        if i + 1 >= argv.length() || argv[i + 1].has_prefix("--") {
+          die("missing value for --" + key)
+        }
+        options[key] = argv[i + 1]
+        i = i + 2
+      } else {
+        positionals.push(arg)
+        i = i + 1
+      }
+    }
+
+    let manifest_path = find_manifest_path()
+    let manifest_json = @json.parse(@fs.read_text(manifest_path))
+    guard manifest_json is Object(release_obj) else {
+      die("invalid manifest JSON: expected object")
+      return
+    }
+
+    let command = if positionals.is_empty() {
+      "release"
+    } else {
+      positionals[0]
+    }
+    if command == "meta" || command == "release" {
+      let field = options.get("field").unwrap_or("")
+      if field.is_empty() {
+        print_json_value(manifest_json)
+        return
+      }
+      match release_obj.get(field) {
+        Some(v) => print_json_value(v)
+        None => die("unknown release field: " + field)
+      }
+      return
+    }
+
+    if command == "asset" {
+      let raw_platform = match options.get("platform") {
+        Some(p) if !p.is_empty() => p
+        _ => detect_host_platform()
+      }
+      let raw_arch = match options.get("arch") {
+        Some(a) if !a.is_empty() => a
+        _ => detect_host_arch()
+      }
+      let raw_link_mode = match options.get("link-mode") {
+        Some(m) if !m.is_empty() => m
+        _ => "static"
+      }
+      let link_mode = raw_link_mode.trim().to_owned().to_lower()
+      if link_mode != "static" && link_mode != "dynamic" {
+        die("unsupported link mode: " + raw_link_mode)
+      }
+      let key = normalize_platform(raw_platform) +
+        ":" +
+        normalize_arch(raw_arch)
+      guard release_obj.get("assets") is Some(Object(assets_obj)) else {
+        die("invalid manifest JSON: missing assets object")
+        return
+      }
+      guard assets_obj.get(key) is Some(Object(base_obj)) else {
+        die("unsupported platform/arch: " + raw_platform + "/" + raw_arch)
+        return
+      }
+      let merged : Map[String, Json] = Map([])
+      for k, v in base_obj {
+        merged[k] = v
+      }
+      merged["key"] = Json::string(key)
+      let archive_key = if link_mode == "static" {
+        "staticArchive"
+      } else {
+        "dynamicArchive"
+      }
+      merged["archive"] = base_obj.get(archive_key).unwrap_or(Json::null())
+      merged["sha256"] = if link_mode == "static" {
+        base_obj.get("staticSha256").unwrap_or(Json::null())
+      } else {
+        Json::null()
+      }
+      merged["linkMode"] = Json::string(link_mode)
+
+      let field = options.get("field").unwrap_or("")
+      if field.is_empty() {
+        print_json_value(Json::object(merged))
+        return
+      }
+      match merged.get(field) {
+        Some(v) => print_json_value(v)
+        None => die("unknown asset field: " + field)
+      }
+      return
+    }
+
+    die("unknown command: " + command)
+  } catch {
+    err => {
+      @stdio.stderr.text.write("error: " + err.to_string() + "\n")
+      @env.exit(1)
+    }
+  }
+}

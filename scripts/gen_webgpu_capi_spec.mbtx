@@ -1,0 +1,1109 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/hashset",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+const LICENSE_HEADER : String = "// Copyright 2025 International Digital Economy Academy\n" +
+  "//\n" +
+  "// Licensed under the Apache License, Version 2.0 (the \"License\");\n" +
+  "// you may not use this file except in compliance with the License.\n" +
+  "// You may obtain a copy of the License at\n" +
+  "//\n" +
+  "//     http://www.apache.org/licenses/LICENSE-2.0\n" +
+  "//\n" +
+  "// Unless required by applicable law or agreed to in writing, software\n" +
+  "// distributed under the License is distributed on an \"AS IS\" BASIS,\n" +
+  "// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n" +
+  "// See the License for the specific language governing permissions and\n" +
+  "// limitations under the License."
+
+///|
+struct Param {
+  name : String
+  mbt_type : String
+}
+
+///|
+struct Func {
+  name : String
+  ret : String
+  params : Array[Param]
+}
+
+///|
+fn handle_type_alias(ty : String) -> String? {
+  match ty {
+    "WGPUAdapter"
+    | "WGPUBindGroup"
+    | "WGPUBindGroupLayout"
+    | "WGPUBuffer"
+    | "WGPUCommandBuffer"
+    | "WGPUCommandEncoder"
+    | "WGPUComputePassEncoder"
+    | "WGPUComputePipeline"
+    | "WGPUDevice"
+    | "WGPUInstance"
+    | "WGPUPipelineLayout"
+    | "WGPUQuerySet"
+    | "WGPUQueue"
+    | "WGPURenderBundle"
+    | "WGPURenderBundleEncoder"
+    | "WGPURenderPassEncoder"
+    | "WGPURenderPipeline"
+    | "WGPUSampler"
+    | "WGPUShaderModule"
+    | "WGPUSurface"
+    | "WGPUTexture"
+    | "WGPUTextureView" => Some("UnitPtr")
+    _ => None
+  }
+}
+
+///|
+fn strip_comments(s : String) -> String {
+  let chars = s.to_array()
+  let n = chars.length()
+  let buf = StringBuilder()
+  let mut i = 0
+  while i < n {
+    if i + 1 < n && chars[i] == '/' && chars[i + 1] == '*' {
+      i = i + 2
+      while i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/') {
+        i = i + 1
+      }
+      if i + 1 < n {
+        i = i + 2
+      } else {
+        i = n
+      }
+    } else if i + 1 < n && chars[i] == '/' && chars[i + 1] == '/' {
+      i = i + 2
+      while i < n && chars[i] != '\n' {
+        i = i + 1
+      }
+    } else {
+      buf.write_char(chars[i])
+      i = i + 1
+    }
+  }
+  buf.to_string()
+}
+
+///|
+fn norm_ws(s : String) -> String {
+  let buf = StringBuilder()
+  let mut in_ws = false
+  let mut started = false
+  for c in s {
+    if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+      if started {
+        in_ws = true
+      }
+    } else {
+      if in_ws {
+        buf.write_char(' ')
+        in_ws = false
+      }
+      buf.write_char(c)
+      started = true
+    }
+  }
+  buf.to_string()
+}
+
+///|
+fn split_lines(text : String) -> Array[String] {
+  let out : Array[String] = []
+  for part in text.split("\n") {
+    let s = part.to_owned()
+    match s.strip_suffix("\r") {
+      Some(v) => out.push(v.to_owned())
+      None => out.push(s)
+    }
+  }
+  out
+}
+
+///|
+fn is_word_char(c : Char) -> Bool {
+  (c >= 'a' && c <= 'z') ||
+  (c >= 'A' && c <= 'Z') ||
+  (c >= '0' && c <= '9') ||
+  c == '_'
+}
+
+///|
+fn remove_whole_word(s : String, word : String) -> String {
+  let chars = s.to_array()
+  let wchars = word.to_array()
+  let n = chars.length()
+  let wn = wchars.length()
+  let buf = StringBuilder()
+  let mut i = 0
+  while i < n {
+    let mut matched = false
+    if i + wn <= n {
+      let prev_ok = i == 0 || !is_word_char(chars[i - 1])
+      let next_ok = i + wn == n || !is_word_char(chars[i + wn])
+      if prev_ok && next_ok {
+        let mut eq = true
+        for j = 0; j < wn; j = j + 1 {
+          if chars[i + j] != wchars[j] {
+            eq = false
+            break
+          }
+        }
+        matched = eq
+      }
+    }
+    if matched {
+      i = i + wn
+    } else {
+      buf.write_char(chars[i])
+      i = i + 1
+    }
+  }
+  buf.to_string()
+}
+
+///|
+fn strip_c_qualifiers(s : String) -> String {
+  let s1 = remove_whole_word(s, "const")
+  let s2 = remove_whole_word(s1, "struct")
+  let s3 = remove_whole_word(s2, "WGPU_NULLABLE")
+  let s4 = remove_whole_word(s3, "WGPU_NONNULL")
+  norm_ws(s4)
+}
+
+///|
+fn mbt_type_for_c(c_ty : String, pointer_depth : Int32) -> String {
+  let clean = strip_c_qualifiers(norm_ws(c_ty))
+  let base = match clean {
+    "void" => "Unit"
+    "char" => "Byte"
+    "int" | "int32_t" => "Int"
+    "uint32_t" | "uint16_t" | "uint8_t" => "UInt"
+    "uint64_t" | "size_t" => "UInt64"
+    "float" => "Float"
+    "double" => "Double"
+    "WGPUBool" => "Bool"
+    _ => clean
+  }
+  if pointer_depth <= 0 {
+    return base
+  }
+  let buf = StringBuilder()
+  buf.write_string(base)
+  for _ in 0..<pointer_depth {
+    buf.write_string("Ptr")
+  }
+  buf.to_string()
+}
+
+///|
+fn find_enum_blocks(h_text : String) -> Array[(String, String)] raise {
+  // Match `typedef enum [Name]? { ... } Name;` (matching original Python regex semantics).
+  let out : Array[(String, String)] = []
+  let re = @string.Regex(
+    "typedef[[:space:]]+enum(?:[[:space:]]+[A-Za-z0-9_]+)?[[:space:]]*\\{(.*?)\\}[[:space:]]*([A-Za-z0-9_]+)[[:space:]]*;",
+  )
+  for m in re.find(h_text) {
+    if m.group(1) is Some(body) && m.group(2) is Some(ty) {
+      out.push((body.to_owned(), ty.to_owned()))
+    }
+  }
+  out
+}
+
+///|
+fn parse_enum_type_names(h_text : String) -> @hashset.HashSet[String] raise {
+  let out : @hashset.HashSet[String] = @hashset.HashSet([])
+  for pair in find_enum_blocks(h_text) {
+    let (_, ty) = pair
+    out.insert(ty)
+  }
+  out
+}
+
+///|
+fn parse_simple_typedef_aliases(h_text : String) -> Map[String, String] {
+  let out : Map[String, String] = Map([])
+  for line in split_lines(h_text) {
+    let s0 = norm_ws(line)
+    if !s0.has_prefix("typedef ") || !s0.has_suffix(";") {
+      continue
+    }
+    if s0.contains("{") || s0.contains("}") {
+      continue
+    }
+    if s0.contains("WGPU_OBJECT_ATTRIBUTE") ||
+      s0.contains("WGPU_FUNCTION_ATTRIBUTE") {
+      continue
+    }
+    let s1 = s0[8:s0.length() - 1].to_owned().trim().to_owned()
+    if s1.contains("(") || s1.contains(")") {
+      continue
+    }
+    let parts : Array[String] = []
+    for p in s1.split(" ") {
+      let tok = p.to_owned()
+      if !tok.is_empty() {
+        parts.push(tok)
+      }
+    }
+    if parts.length() < 2 {
+      continue
+    }
+    let name = parts[parts.length() - 1]
+    let rhs_parts : Array[String] = []
+    for idx = 0; idx < parts.length() - 1; idx = idx + 1 {
+      rhs_parts.push(parts[idx])
+    }
+    let rhs = norm_ws(rhs_parts.join(" "))
+    out[name] = rhs
+  }
+  out
+}
+
+///|
+fn is_primitive_mbt(t : String) -> Bool {
+  match t {
+    "Unit" | "Int" | "UInt" | "UInt64" | "Float" | "Double" | "Bool" | "Byte" =>
+      true
+    _ => false
+  }
+}
+
+///|
+fn resolve_typedef_primitives(
+  typedef_aliases : Map[String, String],
+) -> Map[String, String] {
+  let resolved : Map[String, String] = Map([])
+  fn resolve(name : String, seen : @hashset.HashSet[String]) -> String? {
+    if resolved.get(name) is Some(v) {
+      return Some(v)
+    }
+    if seen.contains(name) {
+      return None
+    }
+    seen.insert(name)
+    guard typedef_aliases.get(name) is Some(rhs) else { return None }
+    let mbt = mbt_type_for_c(rhs, 0)
+    if is_primitive_mbt(mbt) {
+      resolved[name] = mbt
+      return Some(mbt)
+    }
+    match resolve(rhs, seen) {
+      Some(chained) => {
+        resolved[name] = chained
+        Some(chained)
+      }
+      None => None
+    }
+  }
+
+  for name, _ in typedef_aliases {
+    let _ = resolve(name, @hashset.HashSet([]))
+  }
+  resolved
+}
+
+///|
+fn is_upper(c : Char) -> Bool {
+  c >= 'A' && c <= 'Z'
+}
+
+///|
+fn is_lower(c : Char) -> Bool {
+  c >= 'a' && c <= 'z'
+}
+
+///|
+fn is_digit(c : Char) -> Bool {
+  c >= '0' && c <= '9'
+}
+
+///|
+fn camel_to_snake(s : String) -> String {
+  // Pass 1: ([A-Z]+)([A-Z][a-z]) -> \1_\2
+  let c1 = s.to_array()
+  let b1 = StringBuilder()
+  let n1 = c1.length()
+  for i = 0; i < n1; i = i + 1 {
+    b1.write_char(c1[i])
+    if is_upper(c1[i]) &&
+      i + 2 < n1 &&
+      is_upper(c1[i + 1]) &&
+      is_lower(c1[i + 2]) {
+      b1.write_char('_')
+    }
+  }
+  // Pass 2: ([a-z0-9])([A-Z]) -> \1_\2
+  let c2 = b1.to_string().to_array()
+  let b2 = StringBuilder()
+  let n2 = c2.length()
+  for i = 0; i < n2; i = i + 1 {
+    b2.write_char(c2[i])
+    if (is_lower(c2[i]) || is_digit(c2[i])) && i + 1 < n2 && is_upper(c2[i + 1]) {
+      b2.write_char('_')
+    }
+  }
+  let lowered = b2.to_string().replace_all(old="__", new="_").to_lower()
+  // Pass 3: (\d)_([a-z])(?=\b|_) -> \1\2
+  let c3 = lowered.to_array()
+  let n3 = c3.length()
+  let b3 = StringBuilder()
+  let mut i = 0
+  while i < n3 {
+    if is_digit(c3[i]) && i + 2 < n3 && c3[i + 1] == '_' && is_lower(c3[i + 2]) {
+      let after_ok = i + 3 == n3 || c3[i + 3] == '_' || !is_word_char(c3[i + 3])
+      if after_ok {
+        b3.write_char(c3[i])
+        b3.write_char(c3[i + 2])
+        i = i + 3
+        continue
+      }
+    }
+    b3.write_char(c3[i])
+    i = i + 1
+  }
+  b3.to_string()
+}
+
+///|
+fn c_constant_to_mbt_name(c_name : String) -> String {
+  if c_name.strip_prefix("WGPU_") is Some(rest) {
+    return rest.to_owned().to_upper()
+  }
+  guard c_name.strip_prefix("WGPU") is Some(rest_view) else {
+    return camel_to_snake(c_name).to_upper()
+  }
+  let rest = rest_view.to_owned()
+  match rest.split_once("_") {
+    Some((head, tail)) =>
+      (camel_to_snake(head.to_owned()) + "_" + camel_to_snake(tail.to_owned())).to_upper()
+    None => camel_to_snake(rest).to_upper()
+  }
+}
+
+///|
+fn format_hex_upper(value : UInt64, width : Int32) -> String {
+  let digits : Array[Char] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+  ]
+  let rev : Array[Char] = []
+  let mut v = value
+  for _ in 0..<width {
+    rev.push(digits[(v & 0xFUL).to_int()])
+    v = v >> 4
+  }
+  while v > 0UL {
+    rev.push(digits[(v & 0xFUL).to_int()])
+    v = v >> 4
+  }
+  let buf = StringBuilder()
+  let mut i = rev.length() - 1
+  while i >= 0 {
+    buf.write_char(rev[i])
+    i = i - 1
+  }
+  buf.to_string()
+}
+
+///|
+fn mbt_int_literal(value : UInt64, mbt_ty : String) -> String {
+  if mbt_ty == "UInt64" {
+    return "0x" + format_hex_upper(value, 16) + "UL"
+  }
+  "0x" + format_hex_upper(value, 8) + "U"
+}
+
+///|
+fn parse_c_uint64(raw : String) -> UInt64? {
+  let s = raw.trim().to_owned()
+  if s.is_empty() {
+    return None
+  }
+  try {
+    if s.has_prefix("0x") || s.has_prefix("0X") {
+      Some(@string.parse_uint64(s[2:], radix=16))
+    } else if s.has_prefix("0b") || s.has_prefix("0B") {
+      Some(@string.parse_uint64(s[2:], radix=2))
+    } else if s.length() > 1 && s.has_prefix("0") {
+      Some(@string.parse_uint64(s[1:], radix=8))
+    } else {
+      Some(@string.parse_uint64(s, radix=10))
+    }
+  } catch {
+    _ => None
+  }
+}
+
+///|
+fn parse_simple_numeric_macros(
+  h_text : String,
+) -> Array[(String, String, UInt64)] {
+  let out : Array[(String, String, UInt64)] = []
+  for line in split_lines(h_text) {
+    let s = line.trim().to_owned()
+    if !s.has_prefix("#define ") {
+      continue
+    }
+    let rest = s[8:].to_owned().trim_start().to_owned()
+    let split_idx = rest.find_by(fn(c) { c == ' ' || c == '\t' })
+    guard split_idx is Some(idx) else { continue }
+    let name = rest[:idx].to_owned()
+    let rhs = rest[idx:].to_owned().trim().to_owned()
+    guard rhs.strip_prefix("(") is Some(r1) else { continue }
+    guard r1.strip_suffix(")") is Some(inner_view) else { continue }
+    let inner = inner_view.to_owned()
+    if inner.contains("(") || inner.contains(")") {
+      continue
+    }
+    let token = inner.trim().to_owned()
+    if token == "UINT32_MAX" {
+      out.push((name, "UInt", 0xFFFF_FFFFUL))
+    } else if token == "UINT64_MAX" {
+      out.push((name, "UInt64", 0xFFFF_FFFF_FFFF_FFFFUL))
+    } else if token == "SIZE_MAX" {
+      out.push((name, "UInt64", 0xFFFF_FFFF_FFFF_FFFFUL))
+    }
+  }
+  out
+}
+
+///|
+fn parse_enum_constants(
+  h_text : String,
+) -> Array[(String, String, UInt64)] raise {
+  let out : Array[(String, String, UInt64)] = []
+  for pair in find_enum_blocks(h_text) {
+    let (body, _) = pair
+    for line in split_lines(body) {
+      let mut s = norm_ws(strip_comments(line))
+      if s.is_empty() || !s.contains("=") {
+        continue
+      }
+      if s.strip_suffix(",") is Some(v) {
+        s = v.trim().to_owned()
+      }
+      guard s.split_once("=") is Some((name_v, rhs_v)) else { continue }
+      let name = name_v.trim().to_owned()
+      let rhs = rhs_v.trim().to_owned()
+      if parse_c_uint64(rhs) is Some(val) {
+        out.push((name, "UInt", val))
+      }
+    }
+  }
+  out
+}
+
+///|
+fn parse_static_const_numbers(
+  h_text : String,
+  resolved_typedefs : Map[String, String],
+) -> Array[(String, String, UInt64)] {
+  let out : Array[(String, String, UInt64)] = []
+  for line in split_lines(h_text) {
+    let s = norm_ws(strip_comments(line))
+    if !s.has_prefix("static const ") || !s.has_suffix(";") {
+      continue
+    }
+    let inner = s[13:s.length() - 1].to_owned().trim().to_owned()
+    guard inner.split_once("=") is Some((lhs_v, rhs_v)) else { continue }
+    let lhs_parts : Array[String] = []
+    for p in lhs_v.trim().to_owned().split(" ") {
+      let tok = p.to_owned()
+      if !tok.is_empty() {
+        lhs_parts.push(tok)
+      }
+    }
+    if lhs_parts.length() != 2 {
+      continue
+    }
+    let c_ty = lhs_parts[0]
+    let name = lhs_parts[1]
+    let rhs = rhs_v.trim().to_owned()
+    guard parse_c_uint64(rhs) is Some(val) else { continue }
+    let mut mbt_ty = resolved_typedefs.get(c_ty).unwrap_or("UInt")
+    if mbt_ty != "UInt64" && mbt_ty != "UInt" {
+      mbt_ty = "UInt"
+    }
+    out.push((name, mbt_ty, val))
+  }
+  out
+}
+
+///|
+async fn write_webgpu_consts(
+  webgpu_text : String,
+  wgpu_text : String,
+  out_consts : String,
+) -> Unit {
+  let combined = webgpu_text + "\n" + wgpu_text
+  let typedef_aliases = parse_simple_typedef_aliases(combined)
+  let resolved = resolve_typedef_primitives(typedef_aliases)
+
+  let items : Array[(String, String, UInt64)] = []
+  for item in parse_simple_numeric_macros(combined) {
+    items.push(item)
+  }
+  for item in parse_static_const_numbers(combined, resolved) {
+    items.push(item)
+  }
+  for item in parse_enum_constants(combined) {
+    items.push(item)
+  }
+
+  let seen : @hashset.HashSet[String] = @hashset.HashSet([])
+  let uniq : Array[(String, String, UInt64)] = []
+  let by_name : Map[String, (String, UInt64)] = Map([])
+  for item in items {
+    let (name, ty, val) = item
+    if seen.contains(name) {
+      continue
+    }
+    seen.insert(name)
+    by_name[name] = (ty, val)
+    uniq.push((name, ty, val))
+  }
+
+  fn add_alias(alias_name : String, target : String) -> Unit {
+    if by_name.contains(alias_name) {
+      return
+    }
+    if by_name.get(target) is Some(base) {
+      by_name[alias_name] = base
+      uniq.push((alias_name, base.0, base.1))
+    }
+  }
+
+  add_alias("WGPUFeatureName_Subgroup", "WGPUNativeFeature_Subgroup")
+  add_alias("WGPUFeatureName_Subgroup", "WGPUFeatureName_Subgroups")
+  add_alias("WGPUFeatureName_Subgroups", "WGPUFeatureName_Subgroup")
+  add_alias("WGPUFeatureName_ShaderInt64", "WGPUNativeFeature_ShaderInt64")
+
+  let compatibility_consts : Array[(String, String, UInt64)] = [
+    ("WGPUInstanceFlag_Default", "UInt", 0x00000000UL),
+    ("WGPUNativeFeature_ClearTexture", "UInt", 0x00030016UL),
+    ("WGPUNativeFeature_Multiview", "UInt", 0x00030018UL),
+    ("WGPUNativeFeature_ShaderPrimitiveIndex", "UInt", 0x0003001FUL),
+    ("WGPUNativeFeature_ShaderFloat32Atomic", "UInt", 0x00030027UL),
+    ("WGPUNativeFeature_TextureAtomic", "UInt", 0x00030028UL),
+    ("WGPUNativeFeature_ShaderInt64AtomicMinMax", "UInt", 0x0003002CUL),
+    ("WGPUNativeFeature_ShaderInt64AtomicAllOps", "UInt", 0x0003002DUL),
+    ("WGPUNativeFeature_TextureInt64Atomic", "UInt", 0x00030030UL),
+    ("WGPUFeatures_DepthClipControl", "UInt64", 0x0000000000000001UL),
+    ("WGPUFeatures_PushConstants", "UInt64", 0x0000000000010000UL),
+    ("WGPUFeatures_TextureAtomic", "UInt64", 0x0000000010000000UL),
+    ("WGPUFeatures_ShaderInt64", "UInt64", 0x0000002000000000UL),
+    ("WGPUFeatures_Subgroup", "UInt64", 0x0000004000000000UL),
+    ("WGPUFeatures_TextureInt64Atomic", "UInt64", 0x0000400000000000UL),
+    ("WGPUFeatures_ExperimentalMeshShader", "UInt64", 0x0001000000000000UL),
+    (
+      "WGPUFeatures_ExperimentalMeshShaderPoints", "UInt64", 0x0080000000000000UL,
+    ),
+    ("WGPUFeatures_QueryableMask", "UInt64", 0x0081406010010001UL),
+    ("WGPUQueueWorkDoneStatus_InstanceDropped", "UInt", 0x00000002UL),
+    ("WGPUQueueWorkDoneStatus_Unknown", "UInt", 0x00000004UL),
+    ("WGPURequestAdapterStatus_InstanceDropped", "UInt", 0x00000002UL),
+    ("WGPURequestAdapterStatus_Unknown", "UInt", 0x00000005UL),
+    ("WGPURequestDeviceStatus_InstanceDropped", "UInt", 0x00000002UL),
+    ("WGPURequestDeviceStatus_Unknown", "UInt", 0x00000004UL),
+    ("WGPUSurfaceGetCurrentTextureStatus_OutOfMemory", "UInt", 0x00000006UL),
+    ("WGPUSurfaceGetCurrentTextureStatus_DeviceLost", "UInt", 0x00000007UL),
+    ("WGPUWaitStatus_UnsupportedTimeout", "UInt", 0x00000003UL),
+    ("WGPUWaitStatus_UnsupportedCount", "UInt", 0x00000004UL),
+    ("WGPUWaitStatus_UnsupportedMixedSources", "UInt", 0x00000005UL),
+  ]
+  for item in compatibility_consts {
+    let (name, ty, val) = item
+    if !by_name.contains(name) {
+      by_name[name] = (ty, val)
+      uniq.push((name, ty, val))
+    }
+  }
+
+  uniq.sort_by(fn(a, b) { a.0.lexical_compare(b.0) })
+
+  let lines : Array[String] = [
+    LICENSE_HEADER,
+    "",
+    "///|",
+    "/// WebGPU constants (generated from `webgpu.h`).",
+    "///",
+    "/// This file intentionally exposes the full constant surface (enums,",
+    "/// bitflags, and a small subset of numeric `#define`s) for MoonBit usage.",
+    "",
+  ]
+  for item in uniq {
+    let (c_name, mbt_ty, val) = item
+    let mbt_name = c_constant_to_mbt_name(c_name)
+    let lit = mbt_int_literal(val, mbt_ty)
+    lines.push("///|")
+    lines.push("pub const " + mbt_name + " : " + mbt_ty + " = " + lit)
+    lines.push("")
+  }
+  let content = lines.join("\n").trim_end().to_owned() + "\n"
+  @fs.write_text(out_consts, content, create_mode=CreateOrTruncate)
+}
+
+///|
+fn count_stars(s : String) -> Int32 {
+  let mut count = 0
+  for c in s {
+    if c == '*' {
+      count = count + 1
+    }
+  }
+  count
+}
+
+///|
+fn parse_params(params_c_raw : String) -> Array[Param] {
+  let params : Array[Param] = []
+  let params_c = params_c_raw.trim().to_owned()
+  if params_c.is_empty() || params_c == "void" {
+    return params
+  }
+  for part_v in params_c.split(",") {
+    let p = strip_c_qualifiers(norm_ws(part_v.to_owned())).replace_all(
+      old="*",
+      new=" * ",
+    )
+    let tokens : Array[String] = []
+    for tok_v in p.split(" ") {
+      let tok = tok_v.to_owned()
+      if !tok.is_empty() {
+        tokens.push(tok)
+      }
+    }
+    if tokens.is_empty() {
+      continue
+    }
+    let mut name_tok = tokens[tokens.length() - 1]
+    let mut star_depth = 0
+    let base_tokens : Array[String] = []
+    for idx = 0; idx < tokens.length() - 1; idx = idx + 1 {
+      let t = tokens[idx]
+      if t == "*" {
+        star_depth = star_depth + 1
+      } else {
+        base_tokens.push(t)
+      }
+    }
+    let ty_tok = if base_tokens.is_empty() {
+      "void"
+    } else {
+      base_tokens.join(" ")
+    }
+    let mbt_ty = mbt_type_for_c(ty_tok, star_depth)
+    if name_tok == "type" ||
+      name_tok == "let" ||
+      name_tok == "pub" ||
+      name_tok == "fn" ||
+      name_tok == "match" {
+      name_tok = name_tok + "_"
+    }
+    params.push(Param::{ name: name_tok, mbt_type: mbt_ty, })
+  }
+  params
+}
+
+///|
+fn parse_exported_functions(h_text : String) -> Array[Func] raise {
+  let out : Array[Func] = []
+  let chars = h_text.to_array()
+  let n = chars.length()
+  let re_proto = @string.Regex(
+    "^WGPU_EXPORT[[:space:]]+(.+?)[[:space:]]+(wgpu[A-Za-z0-9_]+)[[:space:]]*\\((.*?)\\)[[:space:]]*[^;]*;$",
+  )
+  let mut i = 0
+  while i < n {
+    if i + 11 <= n &&
+      chars[i] == 'W' &&
+      chars[i + 1] == 'G' &&
+      chars[i + 2] == 'P' &&
+      chars[i + 3] == 'U' &&
+      chars[i + 4] == '_' &&
+      chars[i + 5] == 'E' &&
+      chars[i + 6] == 'X' &&
+      chars[i + 7] == 'P' &&
+      chars[i + 8] == 'O' &&
+      chars[i + 9] == 'R' &&
+      chars[i + 10] == 'T' &&
+      (i + 11 == n || !is_word_char(chars[i + 11])) {
+      let mut j = i + 11
+      while j < n && chars[j] != ';' {
+        j = j + 1
+      }
+      if j < n && chars[j] == ';' {
+        let sb = StringBuilder()
+        for k = i; k <= j; k = k + 1 {
+          sb.write_char(chars[k])
+        }
+        let proto = norm_ws(sb.to_string())
+        i = j + 1
+        if proto.contains("typedef") {
+          continue
+        }
+        if re_proto.execute(proto) is Some(m) &&
+          m.group(1) is Some(ret_v) &&
+          m.group(2) is Some(name_v) &&
+          m.group(3) is Some(params_v) {
+          let ret_raw = ret_v.to_owned()
+          let ret_stars = count_stars(ret_raw)
+          let ret_c = ret_raw.replace_all(old="*", new="")
+          let ret = mbt_type_for_c(ret_c, ret_stars)
+          let params = parse_params(params_v.to_owned())
+          out.push(Func::{ name: name_v.to_owned(), ret, params, })
+        }
+        continue
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn parse_any_functions(h_text : String) -> Array[Func] raise {
+  let out : Array[Func] = []
+  let re_proto = @string.Regex(
+    "^(.+?)[[:space:]]*(wgpu[A-Za-z0-9_]+)[[:space:]]*\\((.*?)\\)[[:space:]]*;$",
+  )
+  let mut cur : Array[String]? = None
+  for line in split_lines(h_text) {
+    let s = line.trim().to_owned()
+    let proto = match cur {
+      None => {
+        if !s.contains("wgpu") || s.has_prefix("typedef ") || !s.contains("(") {
+          continue
+        }
+        if s.contains(";") {
+          norm_ws(s)
+        } else {
+          cur = Some([s])
+          continue
+        }
+      }
+      Some(parts) => {
+        parts.push(s)
+        if !s.contains(";") {
+          continue
+        }
+        let joined = norm_ws(parts.join(" "))
+        cur = None
+        joined
+      }
+    }
+    if proto.has_prefix("typedef ") || !proto.contains("wgpu") {
+      continue
+    }
+    if re_proto.execute(proto) is Some(m) &&
+      m.group(1) is Some(ret_v) &&
+      m.group(2) is Some(name_v) &&
+      m.group(3) is Some(params_v) {
+      let ret_raw = ret_v.to_owned()
+      let ret_stars = count_stars(ret_raw)
+      let ret_c = ret_raw.replace_all(old="*", new="")
+      let ret = mbt_type_for_c(ret_c, ret_stars)
+      let params = parse_params(params_v.to_owned())
+      out.push(Func::{ name: name_v.to_owned(), ret, params, })
+    }
+  }
+  out
+}
+
+///|
+fn collect_types(funcs : Array[Func]) -> Array[String] {
+  let tys : @hashset.HashSet[String] = @hashset.HashSet([])
+  for f in funcs {
+    if !is_primitive_mbt(f.ret) {
+      tys.insert(f.ret)
+    }
+    for p in f.params {
+      if !is_primitive_mbt(p.mbt_type) {
+        tys.insert(p.mbt_type)
+      }
+    }
+  }
+  let out : Array[String] = []
+  for t in tys {
+    out.push(t)
+  }
+  out.sort_by(fn(a, b) { a.lexical_compare(b) })
+  out
+}
+
+///|
+fn format_params(params : Array[Param]) -> String {
+  let parts : Array[String] = []
+  for p in params {
+    parts.push(p.name + " : " + p.mbt_type)
+  }
+  parts.join(", ")
+}
+
+///|
+async fn write_spec(
+  funcs : Array[Func],
+  type_list : Array[String],
+  enum_types : @hashset.HashSet[String],
+  typedef_primitives : Map[String, String],
+  out_spec : String,
+) -> Unit {
+  let lines : Array[String] = [
+    LICENSE_HEADER,
+    "",
+    "///|",
+    "/// WebGPU C API contract (generated from webgpu.h).",
+    "///",
+    "/// This is a declaration-only mirror of the upstream header.",
+    "/// It is meant for spec-first / test-first development:",
+    "/// - `moon check` must stay green",
+    "/// - `moon test` is allowed to be red until the real FFI is implemented",
+    "///",
+    "/// Generated by: scripts/gen_webgpu_capi_spec.mbtx",
+  ]
+  for t in type_list {
+    lines.push("")
+    lines.push("///|")
+    if enum_types.contains(t) {
+      lines.push("pub type " + t + " = UInt")
+    } else if typedef_primitives.get(t) is Some(prim) {
+      lines.push("pub type " + t + " = " + prim)
+    } else {
+      lines.push("#declaration_only")
+      lines.push("pub type " + t)
+    }
+  }
+  for f in funcs {
+    lines.push("")
+    lines.push("///|")
+    lines.push("#declaration_only")
+    lines.push(
+      "declare pub fn " +
+      f.name +
+      "(" +
+      format_params(f.params) +
+      ") -> " +
+      f.ret,
+    )
+  }
+  @fs.write_text(
+    out_spec,
+    lines.join("\n") + "\n",
+    create_mode=CreateOrTruncate,
+  )
+}
+
+///|
+async fn write_impl(
+  funcs : Array[Func],
+  type_list : Array[String],
+  enum_types : @hashset.HashSet[String],
+  typedef_primitives : Map[String, String],
+  out_impl : String,
+) -> Unit {
+  let lines : Array[String] = [
+    LICENSE_HEADER,
+    "",
+    "///|",
+    "/// WebGPU C API bindings (generated).",
+    "///",
+    "/// This file exists to satisfy `#declaration_only` items in",
+    "/// `src/c/webgpu_capi_spec.mbt`, so `moon check` has zero",
+    "/// `declaration_unimplemented` warnings.",
+    "///",
+    "/// Generated by: scripts/gen_webgpu_capi_spec.mbtx",
+  ]
+  for t in type_list {
+    if enum_types.contains(t) || typedef_primitives.contains(t) {
+      continue
+    }
+    lines.push("")
+    lines.push("///|")
+    lines.push("#external")
+    match handle_type_alias(t) {
+      Some(alias_name) => lines.push("#alias(" + alias_name + ")")
+      None =>
+        if t != "UIntPtr" && t != "UnitPtr" && t.has_suffix("Ptr") {
+          lines.push("#alias(UnitPtr)")
+        }
+    }
+    lines.push("pub type " + t)
+  }
+  for f in funcs {
+    lines.push("")
+    lines.push("///|")
+    let borrow_params : Array[String] = []
+    for p in f.params {
+      if p.mbt_type.has_suffix("Ptr") {
+        borrow_params.push(p.name)
+      }
+    }
+    if !borrow_params.is_empty() {
+      lines.push("#borrow(" + borrow_params.join(", ") + ")")
+    }
+    lines.push(
+      "pub extern \"C\" fn " +
+      f.name +
+      "(" +
+      format_params(f.params) +
+      ") -> " +
+      f.ret +
+      " = \"" +
+      f.name +
+      "\"",
+    )
+  }
+  @fs.write_text(
+    out_impl,
+    lines.join("\n") + "\n",
+    create_mode=CreateOrTruncate,
+  )
+}
+
+///|
+async fn write_symbol_test(funcs : Array[Func], out_test : String) -> Unit {
+  let lines : Array[String] = [
+    LICENSE_HEADER,
+    "",
+    "///|",
+    "test \"spec: webgpu.h symbol coverage (expected red)\" {",
+    "  // This block is never executed; it only forces the compiler to resolve symbols.",
+    "  if false {",
+  ]
+  for f in funcs {
+    lines.push("    let _ = @wgpu_c." + f.name)
+  }
+  lines.push("  }")
+  lines.push(
+    "  // Snapshot a stable marker so this stays green while providing symbol coverage.",
+  )
+  lines.push(
+    "  inspect(\"symbol coverage ok\", content=\"symbol coverage ok\")",
+  )
+  lines.push("}")
+  @fs.write_text(
+    out_test,
+    lines.join("\n") + "\n",
+    create_mode=CreateOrTruncate,
+  )
+}
+
+///|
+fn func_sig_key(f : Func) -> String {
+  let parts : Array[String] = [f.name, f.ret]
+  for p in f.params {
+    parts.push(p.name + ":" + p.mbt_type)
+  }
+  parts.join("|")
+}
+
+///|
+async fn find_repo_root() -> String {
+  let roots : Array[String] = []
+  if @env.current_dir() is Some(cwd) {
+    roots.push(cwd)
+  }
+  let args = @env.args()
+  if !args.is_empty() {
+    let exe = args[0]
+    match exe.find("/_build/") {
+      Some(idx) => roots.push(exe[:idx].to_owned())
+      None =>
+        match exe.find("\\_build\\") {
+          Some(idx) => roots.push(exe[:idx].to_owned())
+          None => ()
+        }
+    }
+  }
+  for start in roots {
+    let mut cur = @path.Path(start)
+    for _ in 0..<16 {
+      if @fs.exists((cur / @path.Path("moon.mod")).to_string()) &&
+        @fs.exists((cur / @path.Path("src/c/webgpu.h")).to_string()) {
+        return cur.to_string()
+      }
+      let parent = cur.dirname()
+      if parent == cur {
+        break
+      }
+      cur = parent
+    }
+  }
+  @stdio.stderr.text.write("error: could not locate repository root\n")
+  @env.exit(1)
+  ""
+}
+
+///|
+fn main {
+  try {
+    let argv = @env.args()
+    if argv.length() > 1 && (argv[1] == "--help" || argv[1] == "-h") {
+      println(
+        "usage: moon run --target native scripts/gen_webgpu_capi_spec.mbtx",
+      )
+      return
+    }
+    let repo = find_repo_root()
+    let webgpu_h = (@path.Path(repo) / @path.Path("src/c/webgpu.h")).to_string()
+    let wgpu_h = (@path.Path(repo) / @path.Path("src/c/wgpu_native_shim.h")).to_string()
+    let out_spec = (@path.Path(repo) / @path.Path("src/c/webgpu_capi_spec.mbt")).to_string()
+    let out_impl = (@path.Path(repo) / @path.Path("src/c/webgpu_capi.mbt")).to_string()
+    let out_consts = (@path.Path(repo) / @path.Path("src/consts.mbt")).to_string()
+    let out_test = (@path.Path(repo) /
+    @path.Path("src/tests/wgpu_capi_symbols_test.mbt")).to_string()
+
+    let webgpu_text = strip_comments(@fs.read_text(webgpu_h))
+    let wgpu_text = strip_comments(@fs.read_text(wgpu_h))
+    let combined_text = webgpu_text + "\n" + wgpu_text
+
+    let enum_types = parse_enum_type_names(combined_text)
+    let typedef_aliases = parse_simple_typedef_aliases(combined_text)
+    let typedef_primitives = resolve_typedef_primitives(typedef_aliases)
+
+    let raw_funcs : Array[Func] = []
+    for f in parse_exported_functions(webgpu_text) {
+      raw_funcs.push(f)
+    }
+    for f in parse_any_functions(wgpu_text) {
+      raw_funcs.push(f)
+    }
+    if raw_funcs.is_empty() {
+      @stdio.stderr.text.write("No functions found; header format changed?\n")
+      @env.exit(1)
+    }
+
+    let uniq : Map[String, Func] = Map([])
+    for f in raw_funcs {
+      uniq[func_sig_key(f)] = f
+    }
+    let funcs : Array[Func] = []
+    for _, f in uniq {
+      funcs.push(f)
+    }
+    funcs.sort_by(fn(a, b) { a.name.lexical_compare(b.name) })
+
+    let type_list = collect_types(funcs)
+    write_spec(funcs, type_list, enum_types, typedef_primitives, out_spec)
+    write_impl(funcs, type_list, enum_types, typedef_primitives, out_impl)
+    write_symbol_test(funcs, out_test)
+    write_webgpu_consts(webgpu_text, wgpu_text, out_consts)
+  } catch {
+    err => {
+      @stdio.stderr.text.write("error: " + err.to_string() + "\n")
+      @env.exit(1)
+    }
+  }
+}
